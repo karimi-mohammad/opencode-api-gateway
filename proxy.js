@@ -143,7 +143,7 @@ function collectBody(req, limit = MAX_BODY_BYTES) {
             settled = true;
             const body = Buffer.concat(chunks);
             if (req.__traceId && shouldCaptureBodies()) {
-                trace.update(req.__traceId, { requestPreview: previewBody(body, 2000) });
+                trace.update(req.__traceId, { requestPreview: previewBody(body, MAX_TRACE_BODY) });
             }
             resolve(body);
         });
@@ -337,6 +337,14 @@ async function handleAnthropic(req, res, requestId) {
         latencyMs: Date.now() - started,
         ok: result.ok
     });
+
+    if (traceId) {
+        trace.update(traceId, {
+            upstreamUrl: `${UPSTREAM_BASE}${CHAT_PATH}`,
+            upstreamPreview: serialized.slice(0, MAX_TRACE_BODY),
+            upstreamHeaders: result.requestHeaders || null
+        });
+    }
 
     if (!result.ok) {
         const failure = result.text || result.error || '';
@@ -611,6 +619,14 @@ async function handleOpenAI(req, res, requestId) {
         ok: result.ok
     });
 
+    if (traceId) {
+        trace.update(traceId, {
+            upstreamUrl: `${UPSTREAM_BASE}${CHAT_PATH}`,
+            upstreamPreview: serialized.slice(0, MAX_TRACE_BODY),
+            upstreamHeaders: result.requestHeaders || null
+        });
+    }
+
     if (!result.ok) {
         const failure = result.text || result.error || '';
         logEvent('error', 'upstream_error_body', {
@@ -682,6 +698,7 @@ async function handleOpenAI(req, res, requestId) {
 }
 
 async function handleModelList(req, res) {
+    if (req.__traceId) trace.update(req.__traceId, { upstreamUrl: `${UPSTREAM_BASE}${MODELS_PATH}` });
     const { models, error } = await fetchModels();
     const data = (models || [])
         .filter((entry) => entry.id)
@@ -761,6 +778,7 @@ function handleApiKeysDelete(res, id) {
 }
 
 async function handleApiUpstream(req, res) {
+    if (req.__traceId) trace.update(req.__traceId, { upstreamUrl: `${UPSTREAM_BASE}${MODELS_PATH}` });
     const started = Date.now();
     const { models, error } = await fetchModels({ force: true });
     sendJson(res, 200, {
@@ -825,8 +843,17 @@ async function handleApiModelCheck(req, res) {
     }
 
     const started = Date.now();
-    const result = await callUpstream({ body: JSON.stringify(body) });
+    const serialized = JSON.stringify(body);
+    const result = await callUpstream({ body: serialized });
     const latencyMs = Date.now() - started;
+
+    if (traceId) {
+        trace.update(traceId, {
+            upstreamUrl: `${UPSTREAM_BASE}${CHAT_PATH}`,
+            upstreamPreview: serialized.slice(0, MAX_TRACE_BODY),
+            upstreamHeaders: result.requestHeaders || null
+        });
+    }
 
     if (!result.ok) {
         logEvent('warn', 'model_check_failed', {
@@ -894,23 +921,29 @@ async function handleApiModelCheck(req, res) {
 // Server
 // ---------------------------------------------------------------------------
 
-const TRACE_RESPONSE_BYTES = 4000;
+const TRACE_RESPONSE_BYTES = 20000;
+const MAX_TRACE_BODY = 64 * 1024;
 
 /**
  * Record every inbound request (including 404/405/401 and static pages).
  * The panel's own log polling is skipped to avoid a feedback loop, and the
  * key-creation response is never captured because it contains the secret.
  */
-function attachHttpTrace(req, res, pathname, startedAt) {
+function attachHttpTrace(req, res, pathname, url, startedAt) {
     if (pathname === '/api/logs' || !isLoggingEnabled()) return null;
 
     const sensitive = pathname === '/api/keys' && req.method === 'POST';
     const capture = shouldCaptureBodies() && !sensitive;
+    const query = Object.create(null);
+    for (const [key, value] of url.searchParams.entries()) query[key] = value;
+
     const id = trace.begin({
         method: req.method,
         path: pathname,
         kind: 'http',
         requestPreview: '',
+        headers: redactHeaders(req.headers),
+        query,
         streaming: false
     });
     req.__traceId = id;
@@ -922,7 +955,7 @@ function attachHttpTrace(req, res, pathname, startedAt) {
     const finishTrace = () => {
         const current = trace.get(id);
         if (!current) return;
-        const body = capture ? Buffer.concat(chunks).toString('utf8').slice(0, 2000) : '';
+        const body = capture ? Buffer.concat(chunks).toString('utf8').slice(0, 16000) : '';
         trace.finish(id, {
             status: res.headersSent ? res.statusCode : 499,
             latencyMs: Date.now() - startedAt,
@@ -977,7 +1010,7 @@ function createServer() {
             return sendJson(res, 400, { error: 'Invalid URL' });
         }
         const pathname = url.pathname;
-        attachHttpTrace(req, res, pathname, Date.now());
+        attachHttpTrace(req, res, pathname, url, Date.now());
 
         // Dashboard probes would otherwise flood the request log.
         const isProbe = pathname === '/' || pathname === '/health' || pathname.startsWith('/api/');
