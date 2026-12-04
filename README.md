@@ -68,6 +68,7 @@ silently change this proxy.
 | `CCOP_UA` | `opencode/latest/2.0.26/cli` | Client identity sent upstream |
 | `CCOP_TIMEOUT_MS` | `180000` | Upstream response timeout |
 | `CCOP_LOG_MAX_BYTES` | `5242880` | Log rotation threshold |
+| `CCOP_DATA_DIR` | `./data` | API-key store location |
 
 `PROXY_PORT` is still accepted as a fallback for `CCOP_PROXY_URL`.
 
@@ -82,6 +83,29 @@ silently change this proxy.
 
 JSON endpoints behind it: `/api/health`, `/api/health/upstream`, `/api/models`,
 `POST /api/health/model` (`{"model":"...","prompt":"..."}`).
+
+The panel also lists the ready-to-use endpoint URLs and manages API keys.
+
+## API keys
+
+Keys are optional: while the store is empty the proxy accepts every request
+(fresh-install mode). Creating the first key switches `/v1/*` to authenticated
+mode — requests without a valid key get `401`.
+
+- Create, list and revoke keys in the dashboard (`GET/POST /api/keys`,
+  `DELETE /api/keys/:id`).
+- The plaintext key (`sk-ccop-…`) is shown exactly once; only its SHA-256 digest
+  is written to `data/keys.json`. Revoke and create a new one if it is lost.
+- Clients may send it as `Authorization: Bearer sk-ccop-…` or `x-api-key`.
+- Keys only gate this local proxy. Upstream quota is still the shared,
+  keyless `Bearer public` identity, so all local keys share one free-tier quota.
+
+Claude Code example:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:3001
+export ANTHROPIC_AUTH_TOKEN=sk-ccop-...
+```
 
 ## Compatibility
 
@@ -122,8 +146,9 @@ tool-call streaming, UTF-8 chunk splitting, usage reporting and session encoding
 
 ## Notes
 
-- The proxy binds to `127.0.0.1` by default and has no authentication of its
-  own; do not expose it on a network interface.
+- The proxy binds to `127.0.0.1` by default. API keys gate `/v1/*`, but the
+  dashboard and `/api/*` stay open on loopback; do not expose the port on a
+  network interface (`CCOP_HOST`) without putting your own auth in front.
 - `logs/proxy.log` contains request previews (prompts and code). Keep it local
   and out of version control.
 - `POST /v1/messages` short-circuits Claude Code's security-classifier probes

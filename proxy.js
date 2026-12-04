@@ -31,6 +31,16 @@ const {
     buildOpenAICompletion
 } = require('./lib/stream');
 const { callUpstream, fetchModels, cachedModels, warmModels, randomBase62 } = require('./lib/upstream');
+const {
+    createKey,
+    listKeys,
+    removeKey,
+    verifyKey,
+    touchKey,
+    isAuthRequired,
+    keyCount,
+    extractPresentedKey
+} = require('./lib/keys');
 const { DASHBOARD_HTML } = require('./lib/ui');
 
 const SERVICE = 'opencode-proxy';
@@ -554,7 +564,13 @@ async function handleModelList(req, res) {
 // Health API (dashboard)
 // ---------------------------------------------------------------------------
 
+function publicBaseUrl() {
+    const host = HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST;
+    return `http://${host}:${PORT}`;
+}
+
 async function handleApiHealth(req, res) {
+    const baseUrl = publicBaseUrl();
     sendJson(res, 200, {
         ok: true,
         service: SERVICE,
@@ -563,8 +579,47 @@ async function handleApiHealth(req, res) {
         uptimeSeconds: Math.floor(process.uptime()),
         model: DEFAULT_MODEL,
         target: `${UPSTREAM_BASE}${CHAT_PATH}`,
-        proxy: PROXY_URL || 'direct'
+        proxy: PROXY_URL || 'direct',
+        baseUrl,
+        authRequired: isAuthRequired(),
+        keyCount: keyCount(),
+        endpoints: {
+            anthropic: `${baseUrl}/v1/messages`,
+            openai: `${baseUrl}/v1/chat/completions`,
+            models: `${baseUrl}/v1/models`,
+            countTokens: `${baseUrl}/v1/messages/count_tokens`
+        }
     });
+}
+
+function sendAuthError(res, pathname) {
+    const payload = pathname === '/v1/messages'
+        ? {
+            type: 'error',
+            error: { type: 'authentication_error', message: 'Invalid or missing API key. Create one in the dashboard.' }
+        }
+        : {
+            error: { type: 'invalid_request_error', message: 'Invalid or missing API key. Create one in the dashboard.' }
+        };
+    sendJson(res, 401, payload, { 'WWW-Authenticate': 'Bearer' });
+}
+
+async function handleApiKeysCreate(req, res) {
+    let payload = {};
+    try {
+        payload = readJson(await collectBody(req, 64 * 1024));
+    } catch {
+        payload = {};
+    }
+    const { key, record } = createKey(payload.name);
+    logEvent('info', 'api_key_created', { id: record.id, name: record.name });
+    sendJson(res, 201, { ok: true, key, record });
+}
+
+function handleApiKeysDelete(res, id) {
+    if (!removeKey(id)) return sendJson(res, 404, { ok: false, error: 'Key not found' });
+    logEvent('info', 'api_key_revoked', { id });
+    return sendJson(res, 200, { ok: true });
 }
 
 async function handleApiUpstream(req, res) {
@@ -713,6 +768,29 @@ function createServer() {
             }
             if (req.method === 'POST' && pathname === '/api/health/model') {
                 return handleApiModelCheck(req, res);
+            }
+            if (pathname === '/api/keys' && req.method === 'GET') {
+                return sendJson(res, 200, {
+                    ok: true,
+                    authRequired: isAuthRequired(),
+                    keys: listKeys()
+                });
+            }
+            if (pathname === '/api/keys' && req.method === 'POST') {
+                return handleApiKeysCreate(req, res);
+            }
+            if (req.method === 'DELETE' && /^\/api\/keys\/[^/]+$/.test(pathname)) {
+                return handleApiKeysDelete(res, decodeURIComponent(pathname.split('/').pop()));
+            }
+            // API-key gate: active only after the first key exists, so a fresh install
+// stays usable. Keys are local; upstream still uses the shared public identity.
+            if (pathname.startsWith('/v1/') && isAuthRequired()) {
+                const record = verifyKey(extractPresentedKey(req.headers));
+                if (!record) {
+                    logEvent('warn', 'auth_rejected', { requestId, pathname });
+                    return sendAuthError(res, pathname);
+                }
+                touchKey(record);
             }
             if (req.method === 'GET' && pathname === LOCAL_MODELS_PATH) {
                 return handleModelList(req, res);
