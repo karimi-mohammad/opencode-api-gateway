@@ -30,7 +30,7 @@ const {
     buildAnthropicMessage,
     buildOpenAICompletion
 } = require('./lib/stream');
-const { callUpstream, fetchModels, randomBase62 } = require('./lib/upstream');
+const { callUpstream, fetchModels, cachedModels, warmModels, randomBase62 } = require('./lib/upstream');
 const { DASHBOARD_HTML } = require('./lib/ui');
 
 const SERVICE = 'opencode-proxy';
@@ -271,7 +271,7 @@ async function handleAnthropic(req, res, requestId) {
         return sendJson(res, 200, response, { 'Cache-Control': 'no-cache' });
     }
 
-    const { models } = await fetchModels();
+    const models = cachedModels();
     const model = resolveModel(body.model, models);
     const modelMeta = models?.find((entry) => entry.id === model);
 
@@ -323,7 +323,7 @@ async function handleAnthropic(req, res, requestId) {
             upstream.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
         });
         const aggregated = contentType.includes('application/json')
-            ? aggregateJsonChoice(JSON.parse(text))
+            ? aggregateJsonChoice(JSON.parse(text), toolNameMap)
             : aggregateStream(text, toolNameMap);
         const message = buildAnthropicMessage({
             requestId,
@@ -356,7 +356,7 @@ async function handleAnthropic(req, res, requestId) {
             upstream.on('data', (chunk) => chunks.push(chunk));
             upstream.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
         });
-        const aggregated = aggregateJsonChoice(JSON.parse(text));
+        const aggregated = aggregateJsonChoice(JSON.parse(text), toolNameMap);
         const message = buildAnthropicMessage({
             requestId, model, text: aggregated.text, tools: aggregated.tools,
             finishReason: aggregated.finishReason, usage: aggregated.usage, inputTokens
@@ -396,15 +396,18 @@ async function handleAnthropic(req, res, requestId) {
     return undefined;
 }
 
-function aggregateJsonChoice(payload) {
+function aggregateJsonChoice(payload, toolNameMap = null) {
     const choice = payload?.choices?.[0] || {};
     const message = choice.message || {};
-    const tools = (message.tool_calls || []).map((call, index) => ({
-        id: call.id || `toolu_${randomBase62(24)}`,
-        name: call.function?.name || 'tool',
-        args: call.function?.arguments || '{}',
-        index
-    }));
+    const tools = (message.tool_calls || []).map((call, index) => {
+        const sentName = call.function?.name || 'tool';
+        return {
+            id: call.id || `toolu_${randomBase62(24)}`,
+            name: toolNameMap?.get(sentName) || sentName,
+            args: call.function?.arguments || '{}',
+            index
+        };
+    });
     return {
         text: typeof message.content === 'string' ? message.content : '',
         tools,
@@ -479,7 +482,7 @@ async function handleOpenAI(req, res, requestId) {
         toolCount: Array.isArray(body.tools) ? body.tools.length : 0
     });
 
-    const { models } = await fetchModels();
+    const models = cachedModels();
     const model = resolveModel(body.model, models);
     const modelMeta = models?.find((entry) => entry.id === model);
     const wantsStream = body.stream === true;
@@ -520,7 +523,9 @@ async function handleOpenAI(req, res, requestId) {
         result.res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
         result.res.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
     });
-    const aggregated = aggregateStream(text, toolNameMap);
+    const aggregated = String(result.res.headers['content-type'] || '').includes('application/json')
+        ? aggregateJsonChoice(JSON.parse(text), toolNameMap)
+        : aggregateStream(text, toolNameMap);
     return sendJson(res, 200, buildOpenAICompletion({
         requestId,
         model,
@@ -601,7 +606,7 @@ async function handleApiModelCheck(req, res) {
         payload = {};
     }
 
-    const { models } = await fetchModels();
+    const models = cachedModels();
     const model = resolveModel(payload.model, models);
     const modelMeta = models?.find((entry) => entry.id === model);
 
@@ -741,6 +746,9 @@ function createServer() {
 
 function startServer() {
     const server = createServer();
+    // Warm the catalogue in the background so the first chat request never
+    // waits on the (sometimes slow) /zen/v1/models call.
+    warmModels();
     server.listen(PORT, HOST, () => {
         console.log(`${SERVICE} v${VERSION} listening on http://${HOST}:${PORT}`);
         console.log(`Dashboard: http://${HOST}:${PORT}/`);
