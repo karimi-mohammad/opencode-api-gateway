@@ -56,8 +56,8 @@ OpenAI-shaped client should work, but is not covered by tests yet — see
 ## Install and run
 
 ```bash
-git clone https://github.com/karimi-mohammad/claude-code-opencode-proxy.git
-cd claude-code-opencode-proxy
+git clone https://github.com/karimi-mohammad/opencode-api-gateway.git
+cd opencode-api-gateway
 npm start
 ```
 

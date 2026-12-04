@@ -31,10 +31,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/karimi-mohammad/claude-code-opencode-proxy.git"
+    "url": "git+https://github.com/karimi-mohammad/opencode-api-gateway.git"
   },
   "bugs": {
-    "url": "https://github.com/karimi-mohammad/claude-code-opencode-proxy/issues"
+    "url": "https://github.com/karimi-mohammad/opencode-api-gateway/issues"
   },
-  "homepage": "https://github.com/karimi-mohammad/claude-code-opencode-proxy#readme"
+  "homepage": "https://github.com/karimi-mohammad/opencode-api-gateway#readme"
 }
