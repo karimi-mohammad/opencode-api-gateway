@@ -102,6 +102,8 @@ matches by prefix:
 | `claude-sonnet-5` | `mimo-v2.6-flash-free` |
 | `claude-*` | `mimo-v2.6-flash-free` |
 
+The dashboard loads the target list from the live `/zen/v1/models` catalogue
+(free models are labelled), so the mapping target is chosen, not typed.
 Mappings apply to both `/v1/messages` and `/v1/chat/completions`, before the
 free-model check. Stored in `data/settings.json` and editable in the dashboard
 (`POST /api/model-map`, `DELETE /api/model-map?from=...`).
