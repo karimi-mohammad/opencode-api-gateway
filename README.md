@@ -74,17 +74,45 @@ silently change this proxy.
 
 ## Dashboard
 
-`GET /` serves a dependency-free page with three live checks:
+`GET /` serves a dependency-free page with:
 
-- **Local proxy** — `/api/health`
-- **OpenCode server** — `GET /zen/v1/models` through the configured tunnel
-- **Model test** — one tiny completion through the full pipeline, with status,
-  latency and the reply text
+- **Local proxy** — `/api/health` (local only, never reaches upstream)
+- **OpenCode server** — `GET /zen/v1/models` through the configured tunnel,
+  **only when you press the button**
+- **Model test** — one tiny completion through the full pipeline, on demand
+- **Request log** — live list of the last 200 requests with request body and
+  response text, switchable on/off
+- **Model mapping** — rewrite a caller model to any upstream model
+- **Endpoints and API keys** — ready-to-copy URLs, key creation and revocation
+
+Opening the dashboard sends no upstream request: the model list is served from
+cache, and both health checks require an explicit click (and a valid API key
+once keys exist).
 
 JSON endpoints behind it: `/api/health`, `/api/health/upstream`, `/api/models`,
-`POST /api/health/model` (`{"model":"...","prompt":"..."}`).
+`POST /api/health/model`, `/api/settings`, `/api/model-map`, `/api/logs`.
 
-The panel also lists the ready-to-use endpoint URLs and manages API keys.
+## Model mapping
+
+Map a caller model name to the upstream model. Exact names win; a trailing `*`
+matches by prefix:
+
+| From | To |
+| --- | --- |
+| `claude-sonnet-5` | `mimo-v2.6-flash-free` |
+| `claude-*` | `mimo-v2.6-flash-free` |
+
+Mappings apply to both `/v1/messages` and `/v1/chat/completions`, before the
+free-model check. Stored in `data/settings.json` and editable in the dashboard
+(`POST /api/model-map`, `DELETE /api/model-map?from=...`).
+
+## Request log
+
+The dashboard keeps the last 200 requests in memory (method, path, requested →
+used model, status, latency, output tokens, request preview and response text).
+Switch it off in the panel; body capture can be disabled independently. Error
+events still go to `logs/proxy.log`. Restarting the proxy clears the in-memory
+list.
 
 ## API keys
 

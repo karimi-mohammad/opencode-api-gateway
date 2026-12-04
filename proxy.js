@@ -41,6 +41,15 @@ const {
     keyCount,
     extractPresentedKey
 } = require('./lib/keys');
+const {
+    getSettings,
+    updateSettings,
+    addModelMapping,
+    removeModelMapping,
+    isLoggingEnabled,
+    shouldCaptureBodies
+} = require('./lib/settings');
+const trace = require('./lib/trace');
 const { DASHBOARD_HTML } = require('./lib/ui');
 
 const SERVICE = 'opencode-proxy';
@@ -261,7 +270,10 @@ async function handleAnthropic(req, res, requestId) {
         return sendAnthropicError(res, 400, 'Invalid JSON body');
     }
 
-    logEvent('info', 'request_body', {
+    const logging = isLoggingEnabled();
+    const captureBodies = shouldCaptureBodies();
+
+    if (logging) logEvent('info', 'request_body', {
         requestId,
         label: 'anthropic_original',
         byteLength: bodyBuffer.length,
@@ -289,7 +301,17 @@ async function handleAnthropic(req, res, requestId) {
     const toolNameMap = finalizeChatBody(openaiBody, { modelMeta });
     const serialized = JSON.stringify(openaiBody);
 
-    logEvent('info', 'request_body', {
+    const traceId = logging ? trace.begin({
+        method: req.method,
+        path: '/v1/messages',
+        kind: 'anthropic',
+        requestedModel: body.model || null,
+        model,
+        streaming: body.stream !== false,
+        requestPreview: captureBodies ? previewBody(bodyBuffer, 2000) : ''
+    }) : null;
+
+    if (logging) logEvent('info', 'request_body', {
         requestId,
         label: 'anthropic_transformed',
         byteLength: Buffer.byteLength(serialized),
@@ -313,12 +335,21 @@ async function handleAnthropic(req, res, requestId) {
     });
 
     if (!result.ok) {
+        const failure = result.text || result.error || '';
         logEvent('error', 'upstream_error_body', {
             requestId,
             statusCode: result.statusCode,
-            preview: previewBody(Buffer.from(result.text || result.error || ''), 4000)
+            preview: previewBody(Buffer.from(failure), 4000)
         });
-        return sendAnthropicError(res, result.statusCode || 502, result.text || result.error);
+        if (traceId) {
+            trace.finish(traceId, {
+                status: result.statusCode || 502,
+                latencyMs: Date.now() - started,
+                error: extractErrorMessage(failure),
+                responsePreview: captureBodies ? previewBody(Buffer.from(failure), 2000) : ''
+            });
+        }
+        return sendAnthropicError(res, result.statusCode || 502, failure);
     }
 
     const upstream = result.res;
@@ -350,6 +381,15 @@ async function handleAnthropic(req, res, requestId) {
             outputTokens: message.usage.output_tokens,
             stopReason: message.stop_reason
         });
+        if (traceId) {
+            trace.finish(traceId, {
+                status: 200,
+                latencyMs: Date.now() - started,
+                outputTokens: message.usage.output_tokens,
+                stopReason: message.stop_reason,
+                responsePreview: captureBodies ? previewBody(Buffer.from(JSON.stringify(message)), 2000) : ''
+            });
+        }
         return sendJson(res, 200, message, { 'Cache-Control': 'no-cache' });
     }
 
@@ -371,7 +411,7 @@ async function handleAnthropic(req, res, requestId) {
             requestId, model, text: aggregated.text, tools: aggregated.tools,
             finishReason: aggregated.finishReason, usage: aggregated.usage, inputTokens
         });
-        const writer = new AnthropicStreamWriter(res, { requestId, model, inputTokens });
+        const writer = new AnthropicStreamWriter(res, { requestId, model, inputTokens, capture: captureBodies });
         writer.start();
         let toolIndex = 0;
         for (const block of message.content) {
@@ -384,6 +424,15 @@ async function handleAnthropic(req, res, requestId) {
         writer.usage = message.usage;
         writer.finishReason = message.stop_reason === 'tool_use' ? 'tool_calls' : null;
         writer.finish();
+        if (traceId) {
+            trace.finish(traceId, {
+                status: 200,
+                latencyMs: Date.now() - started,
+                outputTokens: message.usage.output_tokens,
+                stopReason: message.stop_reason,
+                responsePreview: captureBodies ? previewBody(Buffer.from(JSON.stringify(message)), 2000) : ''
+            });
+        }
         return;
     }
 
@@ -391,17 +440,36 @@ async function handleAnthropic(req, res, requestId) {
         requestId,
         model,
         inputTokens,
-        toolNameMap
+        toolNameMap,
+        capture: captureBodies
     });
     writer.start();
+
+    let traceClosed = false;
+    const finishTrace = () => {
+        if (!traceId || traceClosed) return;
+        traceClosed = true;
+        const preview = [writer.capturedText, writer.capturedTools.length ? `\n[tools: ${writer.capturedTools.join(', ')}]` : '']
+            .filter(Boolean).join('');
+        trace.finish(traceId, {
+            status: 200,
+            latencyMs: Date.now() - started,
+            outputTokens: writer.usage.output_tokens,
+            stopReason: writer.sawToolUse ? 'tool_use' : 'end_turn',
+            responsePreview: captureBodies ? preview.slice(0, 2000) : ''
+        });
+    };
+
     upstream.on('data', (chunk) => writer.handleChunk(chunk));
-    upstream.on('end', () => writer.finish());
+    upstream.on('end', () => { writer.finish(); finishTrace(); });
     upstream.on('error', (error) => {
         logEvent('error', 'upstream_stream_error', { requestId, message: error.message });
         writer.finish();
+        finishTrace();
     });
     res.on('close', () => {
         if (!upstream.destroyed) upstream.destroy();
+        finishTrace();
     });
     return undefined;
 }
@@ -429,7 +497,7 @@ function aggregateJsonChoice(payload, toolNameMap = null) {
     };
 }
 
-function pipeOpenAISse(res, upstream, toolNameMap) {
+function pipeOpenAISse(res, upstream, toolNameMap, { capture = null, onEnd = null } = {}) {
     res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
@@ -437,8 +505,10 @@ function pipeOpenAISse(res, upstream, toolNameMap) {
         'X-Accel-Buffering': 'no'
     });
 
-    if (!toolNameMap || toolNameMap.size === 0) {
+    const hasRename = Boolean(toolNameMap && toolNameMap.size);
+    if (!hasRename && !capture) {
         upstream.pipe(res);
+        if (onEnd) upstream.on('end', () => onEnd({ text: '', tools: [] }));
         return;
     }
 
@@ -461,6 +531,16 @@ function pipeOpenAISse(res, upstream, toolNameMap) {
             }
             try {
                 const parsed = restoreToolNames(JSON.parse(data), toolNameMap);
+                if (capture) {
+                    const delta = parsed?.choices?.[0]?.delta || {};
+                    if (typeof delta.content === 'string' && capture.text.length < 4000) {
+                        capture.text += delta.content;
+                    }
+                    for (const call of delta.tool_calls || []) {
+                        const name = call?.function?.name;
+                        if (name && !capture.tools.includes(name)) capture.tools.push(name);
+                    }
+                }
                 res.write(`data: ${JSON.stringify(parsed)}\n`);
             } catch {
                 res.write(`${line}\n`);
@@ -471,6 +551,7 @@ function pipeOpenAISse(res, upstream, toolNameMap) {
         buffer += decoder.end();
         if (buffer) res.write(buffer);
         res.end();
+        if (onEnd) onEnd(capture || { text: '', tools: [] });
     });
 }
 
@@ -483,7 +564,9 @@ async function handleOpenAI(req, res, requestId) {
         return sendJson(res, 400, { error: { message: 'Invalid JSON body', type: 'invalid_request_error' } });
     }
 
-    logEvent('info', 'request_body', {
+    const logging = isLoggingEnabled();
+    const captureBodies = shouldCaptureBodies();
+    if (logging) logEvent('info', 'request_body', {
         requestId,
         label: 'openai_original',
         byteLength: bodyBuffer.length,
@@ -493,10 +576,21 @@ async function handleOpenAI(req, res, requestId) {
     });
 
     const models = cachedModels();
+    const requestedModel = body.model || null;
     const model = resolveModel(body.model, models);
     const modelMeta = models?.find((entry) => entry.id === model);
     const wantsStream = body.stream === true;
     body.model = model;
+
+    const traceId = logging ? trace.begin({
+        method: req.method,
+        path: '/v1/chat/completions',
+        kind: 'openai',
+        requestedModel,
+        model,
+        streaming: wantsStream,
+        requestPreview: captureBodies ? previewBody(bodyBuffer, 2000) : ''
+    }) : null;
 
     const toolNameMap = finalizeChatBody(body, { modelMeta });
     const serialized = JSON.stringify(body);
@@ -514,18 +608,43 @@ async function handleOpenAI(req, res, requestId) {
     });
 
     if (!result.ok) {
+        const failure = result.text || result.error || '';
         logEvent('error', 'upstream_error_body', {
             requestId,
             statusCode: result.statusCode,
-            preview: previewBody(Buffer.from(result.text || result.error || ''), 4000)
+            preview: previewBody(Buffer.from(failure), 4000)
         });
+        if (traceId) {
+            trace.finish(traceId, {
+                status: result.statusCode || 502,
+                latencyMs: Date.now() - started,
+                error: extractErrorMessage(failure),
+                responsePreview: captureBodies ? previewBody(Buffer.from(failure), 2000) : ''
+            });
+        }
         const payload = (() => {
-            try { return JSON.parse(result.text); } catch { return { error: { message: result.text || result.error } }; }
+            try { return JSON.parse(result.text); } catch { return { error: { message: failure } }; }
         })();
         return sendJson(res, result.statusCode || 502, payload);
     }
 
-    if (wantsStream) return pipeOpenAISse(res, result.res, toolNameMap);
+    if (wantsStream) {
+        const capture = captureBodies ? { text: '', tools: [] } : null;
+        return pipeOpenAISse(res, result.res, toolNameMap, {
+            capture,
+            onEnd: (summary) => {
+                if (!traceId) return;
+                const preview = [summary?.text || '', summary?.tools?.length ? `\n[tools: ${summary.tools.join(', ')}]` : '']
+                    .filter(Boolean).join('');
+                trace.finish(traceId, {
+                    status: 200,
+                    latencyMs: Date.now() - started,
+                    stopReason: summary?.tools?.length ? 'tool_use' : 'end_turn',
+                    responsePreview: captureBodies ? preview.slice(0, 2000) : ''
+                });
+            }
+        });
+    }
 
     const text = await new Promise((resolve) => {
         const chunks = [];
@@ -536,14 +655,26 @@ async function handleOpenAI(req, res, requestId) {
     const aggregated = String(result.res.headers['content-type'] || '').includes('application/json')
         ? aggregateJsonChoice(JSON.parse(text), toolNameMap)
         : aggregateStream(text, toolNameMap);
-    return sendJson(res, 200, buildOpenAICompletion({
+    const completion = buildOpenAICompletion({
         requestId,
         model,
         text: aggregated.text,
         tools: aggregated.tools,
         finishReason: aggregated.finishReason,
         usage: aggregated.usage
-    }));
+    });
+    if (traceId) {
+        const preview = [aggregated.text || '', aggregated.tools.length ? `\n[tools: ${aggregated.tools.map((t) => t.name).join(', ')}]` : '']
+            .filter(Boolean).join('');
+        trace.finish(traceId, {
+            status: 200,
+            latencyMs: Date.now() - started,
+            outputTokens: aggregated.usage.output_tokens,
+            stopReason: aggregated.tools.length ? 'tool_use' : 'end_turn',
+            responsePreview: captureBodies ? preview.slice(0, 2000) : ''
+        });
+    }
+    return sendJson(res, 200, completion);
 }
 
 async function handleModelList(req, res) {
@@ -583,6 +714,8 @@ async function handleApiHealth(req, res) {
         baseUrl,
         authRequired: isAuthRequired(),
         keyCount: keyCount(),
+        logging: isLoggingEnabled(),
+        captureBodies: shouldCaptureBodies(),
         endpoints: {
             anthropic: `${baseUrl}/v1/messages`,
             openai: `${baseUrl}/v1/chat/completions`,
@@ -602,6 +735,18 @@ function sendAuthError(res, pathname) {
             error: { type: 'invalid_request_error', message: 'Invalid or missing API key. Create one in the dashboard.' }
         };
     sendJson(res, 401, payload, { 'WWW-Authenticate': 'Bearer' });
+}
+
+/** Key gate for dashboard actions that touch the upstream (health/model tests). */
+function requireApiKey(req, res) {
+    if (!isAuthRequired()) return true;
+    const record = verifyKey(extractPresentedKey(req.headers));
+    if (!record) {
+        sendJson(res, 401, { ok: false, error: 'برای این عملیات یک کلید API معتبر لازم است' });
+        return false;
+    }
+    touchKey(record);
+    return true;
 }
 
 async function handleApiKeysCreate(req, res) {
@@ -637,7 +782,12 @@ async function handleApiUpstream(req, res) {
 
 async function handleApiModels(req, res, url) {
     const force = url.searchParams.get('force') === '1';
-    const { models, error, cached } = await fetchModels({ force });
+    // `cached=1` never touches the network, so opening the dashboard cannot
+    // send an upstream request on its own.
+    const cacheOnly = url.searchParams.get('cached') === '1';
+    const { models, error, cached } = cacheOnly
+        ? { models: cachedModels(), error: null, cached: true }
+        : await fetchModels({ force });
     sendJson(res, 200, {
         ok: !error,
         defaultModel: DEFAULT_MODEL,
@@ -672,6 +822,16 @@ async function handleApiModelCheck(req, res) {
     };
     finalizeChatBody(body, { modelMeta });
 
+    const traceId = isLoggingEnabled() ? trace.begin({
+        method: 'POST',
+        path: '/api/health/model',
+        kind: 'test',
+        requestedModel: payload.model || null,
+        model,
+        streaming: true,
+        requestPreview: shouldCaptureBodies() ? JSON.stringify(body).slice(0, 2000) : ''
+    }) : null;
+
     const started = Date.now();
     const result = await callUpstream({ body: JSON.stringify(body) });
     const latencyMs = Date.now() - started;
@@ -683,6 +843,16 @@ async function handleApiModelCheck(req, res) {
             latencyMs,
             preview: previewBody(Buffer.from(result.text || result.error || ''), 1000)
         });
+        if (traceId) {
+            trace.finish(traceId, {
+                status: result.statusCode,
+                latencyMs,
+                error: extractErrorMessage(result.text || result.error),
+                responsePreview: shouldCaptureBodies()
+                    ? previewBody(Buffer.from(result.text || result.error || ''), 2000)
+                    : ''
+            });
+        }
         return sendJson(res, 200, {
             ok: false,
             model,
@@ -707,6 +877,16 @@ async function handleApiModelCheck(req, res) {
         latencyMs,
         outputTokens: aggregated.usage.output_tokens
     });
+
+    if (traceId) {
+        trace.finish(traceId, {
+            status: result.statusCode,
+            latencyMs,
+            outputTokens: aggregated.usage.output_tokens,
+            stopReason: 'end_turn',
+            responsePreview: shouldCaptureBodies() ? (aggregated.text || '').slice(0, 2000) : ''
+        });
+    }
 
     sendJson(res, 200, {
         ok: true,
@@ -761,12 +941,14 @@ function createServer() {
                 return handleApiHealth(req, res);
             }
             if (req.method === 'GET' && pathname === '/api/health/upstream') {
+                if (!requireApiKey(req, res)) return;
                 return handleApiUpstream(req, res);
             }
             if (req.method === 'GET' && pathname === '/api/models') {
                 return handleApiModels(req, res, url);
             }
             if (req.method === 'POST' && pathname === '/api/health/model') {
+                if (!requireApiKey(req, res)) return;
                 return handleApiModelCheck(req, res);
             }
             if (pathname === '/api/keys' && req.method === 'GET') {
@@ -781,6 +963,40 @@ function createServer() {
             }
             if (req.method === 'DELETE' && /^\/api\/keys\/[^/]+$/.test(pathname)) {
                 return handleApiKeysDelete(res, decodeURIComponent(pathname.split('/').pop()));
+            }
+            if (pathname === '/api/settings' && req.method === 'GET') {
+                return sendJson(res, 200, { ok: true, authRequired: isAuthRequired(), settings: getSettings() });
+            }
+            if (pathname === '/api/settings' && req.method === 'POST') {
+                let patch = {};
+                try { patch = readJson(await collectBody(req, 64 * 1024)); } catch { patch = {}; }
+                return sendJson(res, 200, { ok: true, settings: updateSettings(patch) });
+            }
+            if (pathname === '/api/model-map' && req.method === 'POST') {
+                let payload = {};
+                try { payload = readJson(await collectBody(req, 64 * 1024)); } catch { payload = {}; }
+                const added = addModelMapping(payload.from, payload.to);
+                if (!added.ok) return sendJson(res, 400, { ok: false, error: added.error });
+                return sendJson(res, 200, { ok: true, settings: added.settings });
+            }
+            if (pathname === '/api/model-map' && req.method === 'DELETE') {
+                const from = url.searchParams.get('from') || '';
+                const removed = removeModelMapping(from);
+                return sendJson(res, removed ? 200 : 404, { ok: removed, settings: getSettings() });
+            }
+            if (pathname === '/api/logs' && req.method === 'GET') {
+                const after = Number(url.searchParams.get('after') || 0);
+                return sendJson(res, 200, {
+                    ok: true,
+                    enabled: isLoggingEnabled(),
+                    captureBodies: shouldCaptureBodies(),
+                    max: trace.MAX_ENTRIES,
+                    entries: trace.list(Number.isFinite(after) ? after : 0, 100)
+                });
+            }
+            if (pathname === '/api/logs' && req.method === 'DELETE') {
+                trace.clear();
+                return sendJson(res, 200, { ok: true });
             }
             // API-key gate: active only after the first key exists, so a fresh install
 // stays usable. Keys are local; upstream still uses the shared public identity.
