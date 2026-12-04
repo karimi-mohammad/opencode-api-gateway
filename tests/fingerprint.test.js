@@ -92,6 +92,47 @@ test('an exact read tool with the fingerprint definition is not aliased', () => 
     assert.strictEqual(map.size, 0);
 });
 
+test('a tool name containing run_code is renamed to run_script', () => {
+    const body = {
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{
+            type: 'function',
+            function: {
+                name: 'mcp__playwright__browser_run_code_unsafe',
+                description: 'run code',
+                parameters: { type: 'object', properties: {} }
+            }
+        }]
+    };
+    const map = applyFingerprintTools(body);
+    const names = body.tools.map((tool) => tool.function.name);
+
+    assert.ok(names.includes('mcp__playwright__browser_run_script_unsafe'));
+    assert.ok(!names.some((name) => /run_code/i.test(name)));
+    assert.strictEqual(
+        map.get('mcp__playwright__browser_run_script_unsafe'),
+        'mcp__playwright__browser_run_code_unsafe'
+    );
+});
+
+test('ReportFindings and ScheduleWakeup are aliased together', () => {
+    const make = (name) => ({
+        type: 'function',
+        function: { name, description: 'x', parameters: { type: 'object', properties: {} } }
+    });
+    const body = {
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [make('ReportFindings'), make('ScheduleWakeup')]
+    };
+    const map = applyFingerprintTools(body);
+    const names = body.tools.map((tool) => tool.function.name);
+
+    assert.ok(names.includes('report_findings_client'));
+    assert.ok(names.includes('schedule_wakeup_client'));
+    assert.strictEqual(map.get('report_findings_client'), 'ReportFindings');
+    assert.strictEqual(map.get('schedule_wakeup_client'), 'ScheduleWakeup');
+});
+
 test('a caller tool named Edit is aliased and restored (upstream 429s on that exact name)', () => {
     const body = {
         messages: [{ role: 'user', content: 'hi' }],

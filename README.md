@@ -175,10 +175,14 @@ here; removing any one of them turns the response into
 - **Tools** — `read` and `shell` must be declared with the CLI's exact
   descriptions and schemas. Caller tools are preserved; a caller tool that
   collides with a fingerprint name (case-insensitively, e.g. Claude Code's
-  `Read`) is sent under an alias and restored in the response. Some exact names
-  are refused by upstream for unrelated reasons: `Edit` returned 429 (while
-  `edit`, `EditX`, `Write` and `MultiEdit` passed, live 2026-12-04), so it
-  travels as `edit_client` and is renamed back on the response.
+  `Read`) is sent under an alias and restored in the response. Some names are
+  refused by upstream for unrelated reasons (all live-probed 2026-12-04):
+  `Edit` alone returns 429 (while `edit`, `EditX`, `Write` and `MultiEdit`
+  pass) and travels as `edit_client`; any name containing `run_code` returns
+  429 (`browser_run`, `browser_run_script` pass) and is rewritten to
+  `run_script`; and the pair `ReportFindings` + `ScheduleWakeup` is rejected
+  together although each passes alone, so both are aliased. All aliases are
+  renamed back on the response.
 - **System prompt** — the CLI `<env>` block is appended without replacing the
   caller's prompt, plus a note telling the model the placeholder tools are
   off-limits.
