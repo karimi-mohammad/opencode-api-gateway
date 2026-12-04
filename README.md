@@ -114,12 +114,14 @@ The dashboard records the last 200 inbound requests to the proxy port — every
 route, including model-list calls, 401/404/405 responses and handler errors, not
 just chat requests. Each entry has method, path, requested → used model, status,
 latency, output tokens, **all inbound headers** (secrets redacted), query
-parameters, the client body (up to 64 KB), the upstream URL and headers, the
-exact **body sent upstream** (up to 64 KB) and the response (up to 16 KB).
+parameters, the client body (up to 512 KB), the upstream URL and headers, the
+exact **body sent upstream** (up to 512 KB) and the response (up to 16 KB).
 
 That upstream body/header pair is the key diagnostic: inbound headers never
 reach `opencode.ai` (the proxy builds its own), so a 429 caused by a third-party
 client has to come from the body — tools, tool_choice, messages or extra params.
+Every failed request is also dumped in full (headers + body + upstream response)
+to `logs/failed/<timestamp>-<requestId>.json` and linked from the panel entry.
 
 Two deliberate exceptions:
 

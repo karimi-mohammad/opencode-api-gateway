@@ -152,6 +152,48 @@ function collectBody(req, limit = MAX_BODY_BYTES) {
     });
 }
 
+function traceChatMeta(traceId, body, serialized) {
+    if (!traceId) return;
+    const tools = Array.isArray(body.tools) ? body.tools : [];
+    trace.update(traceId, {
+        toolCount: tools.length,
+        toolNames: tools.map((tool) => tool?.function?.name).filter(Boolean),
+        toolChoice: JSON.stringify(body.tool_choice ?? null),
+        bodyBytes: Buffer.byteLength(serialized)
+    });
+}
+
+function dumpFailedRequest(requestId, kind, upstreamUrl, headers, body, status, responseText) {
+    try {
+        const dir = path.join(LOG_DIR, 'failed');
+        fs.mkdirSync(dir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const file = path.join(dir, `${stamp}-${requestId}.json`);
+        const bodyText = String(body ?? '');
+        const payload = {
+            requestId,
+            at: new Date().toISOString(),
+            kind,
+            upstreamUrl,
+            status,
+            upstreamHeaders: headers || null,
+            bodyBytes: Buffer.byteLength(bodyText),
+            truncated: bodyText.length > MAX_DUMP_BODY,
+            body: bodyText.length > MAX_DUMP_BODY ? bodyText.slice(0, MAX_DUMP_BODY) : bodyText,
+            response: String(responseText ?? '').slice(0, 100000)
+        };
+        fs.writeFileSync(file, JSON.stringify(payload, null, 2));
+        logEvent('warn', 'failed_request_dump', {
+            requestId,
+            file: path.relative(__dirname, file),
+            bodyBytes: payload.bodyBytes
+        });
+        return path.relative(__dirname, file);
+    } catch (error) {
+        logEvent('error', 'failed_request_dump_error', { requestId, message: error.message });
+        return null;
+    }
+}
 function extractErrorMessage(text) {
     if (!text) return '';
     try {
@@ -313,6 +355,7 @@ async function handleAnthropic(req, res, requestId) {
             model,
             streaming: body.stream !== false
         });
+        traceChatMeta(traceId, openaiBody, serialized);
     }
 
     if (logging) logEvent('info', 'request_body', {
@@ -353,11 +396,16 @@ async function handleAnthropic(req, res, requestId) {
             statusCode: result.statusCode,
             preview: previewBody(Buffer.from(failure), 4000)
         });
+        const dumpFile = dumpFailedRequest(
+            requestId, 'anthropic', `${UPSTREAM_BASE}${CHAT_PATH}`,
+            result.requestHeaders, serialized, result.statusCode, failure
+        );
         if (traceId) {
             trace.finish(traceId, {
                 status: result.statusCode || 502,
                 latencyMs: Date.now() - started,
                 error: extractErrorMessage(failure),
+                dumpFile,
                 responsePreview: captureBodies ? previewBody(Buffer.from(failure), 2000) : ''
             });
         }
@@ -606,6 +654,7 @@ async function handleOpenAI(req, res, requestId) {
 
     const toolNameMap = finalizeChatBody(body, { modelMeta });
     const serialized = JSON.stringify(body);
+    traceChatMeta(traceId, body, serialized);
 
     const controller = new AbortController();
     res.on('close', () => controller.abort());
@@ -634,11 +683,16 @@ async function handleOpenAI(req, res, requestId) {
             statusCode: result.statusCode,
             preview: previewBody(Buffer.from(failure), 4000)
         });
+        const dumpFile = dumpFailedRequest(
+            requestId, 'openai', `${UPSTREAM_BASE}${CHAT_PATH}`,
+            result.requestHeaders, serialized, result.statusCode, failure
+        );
         if (traceId) {
             trace.finish(traceId, {
                 status: result.statusCode || 502,
                 latencyMs: Date.now() - started,
                 error: extractErrorMessage(failure),
+                dumpFile,
                 responsePreview: captureBodies ? previewBody(Buffer.from(failure), 2000) : ''
             });
         }
@@ -844,6 +898,7 @@ async function handleApiModelCheck(req, res) {
 
     const started = Date.now();
     const serialized = JSON.stringify(body);
+    traceChatMeta(traceId, body, serialized);
     const result = await callUpstream({ body: serialized });
     const latencyMs = Date.now() - started;
 
@@ -862,11 +917,16 @@ async function handleApiModelCheck(req, res) {
             latencyMs,
             preview: previewBody(Buffer.from(result.text || result.error || ''), 1000)
         });
+        const dumpFile = dumpFailedRequest(
+            requestId, 'test', `${UPSTREAM_BASE}${CHAT_PATH}`,
+            result.requestHeaders, serialized, result.statusCode, result.text || result.error
+        );
         if (traceId) {
             trace.finish(traceId, {
                 status: result.statusCode,
                 latencyMs,
                 error: extractErrorMessage(result.text || result.error),
+                dumpFile,
                 responsePreview: shouldCaptureBodies()
                     ? previewBody(Buffer.from(result.text || result.error || ''), 2000)
                     : ''
@@ -922,7 +982,8 @@ async function handleApiModelCheck(req, res) {
 // ---------------------------------------------------------------------------
 
 const TRACE_RESPONSE_BYTES = 20000;
-const MAX_TRACE_BODY = 64 * 1024;
+const MAX_TRACE_BODY = Number(process.env.CCOP_MAX_TRACE_BODY || 512 * 1024);
+const MAX_DUMP_BODY = 5 * 1024 * 1024;
 
 /**
  * Record every inbound request (including 404/405/401 and static pages).
