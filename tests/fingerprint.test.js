@@ -92,6 +92,33 @@ test('an exact read tool with the fingerprint definition is not aliased', () => 
     assert.strictEqual(map.size, 0);
 });
 
+test('a caller tool named Edit is aliased and restored (upstream 429s on that exact name)', () => {
+    const body = {
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{
+            type: 'function',
+            function: {
+                name: 'Edit',
+                description: 'edit a file',
+                parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] }
+            }
+        }]
+    };
+    const map = applyFingerprintTools(body);
+    const names = body.tools.map((tool) => tool.function.name);
+
+    assert.ok(names.includes('edit_client'), 'Edit must travel under an alias');
+    assert.ok(!names.includes('Edit'));
+    assert.strictEqual(map.get('edit_client'), 'Edit');
+
+    const restored = restoreToolNames({
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_1', name: 'edit_client', input: {} }
+    }, map);
+    assert.strictEqual(restored.content_block.name, 'Edit');
+});
+
 test('tools whose name contains "terminal" are aliased', () => {
     const body = {
         messages: [{ role: 'user', content: 'hi' }],
