@@ -86,8 +86,8 @@ silently change this proxy.
 - **Endpoints and API keys** — ready-to-copy URLs, key creation and revocation
 
 Opening the dashboard sends no upstream request: the model list is served from
-cache, and both health checks require an explicit click. The upstream probe is
-public; the model test needs a valid API key once keys exist.
+cache, and both health checks require an explicit click. Both probes are local
+dashboard actions and need no API key.
 
 JSON endpoints behind it: `/api/health`, `/api/health/upstream`, `/api/models`,
 `POST /api/health/model`, `/api/settings`, `/api/model-map`, `/api/logs`.
@@ -132,7 +132,8 @@ Keys are optional: while the store is empty the proxy accepts every request
 (fresh-install mode). Creating the first key protects the chat endpoints
 (`POST /v1/messages`, `POST /v1/chat/completions`,
 `POST /v1/messages/count_tokens`); requests without a valid key get `401`.
-`GET /v1/models`, `GET /api/models` and `GET /api/health/upstream` stay public.
+`GET /v1/models`, `GET /api/models`, `GET /api/health/upstream` and the
+dashboard's model test stay public.
 
 - Create, list and revoke keys in the dashboard (`GET/POST /api/keys`,
   `DELETE /api/keys/:id`).

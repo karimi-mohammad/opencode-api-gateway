@@ -741,17 +741,6 @@ function sendAuthError(res, pathname) {
     sendJson(res, 401, payload, { 'WWW-Authenticate': 'Bearer' });
 }
 
-/** Key gate for dashboard actions that touch the upstream (health/model tests). */
-function requireApiKey(req, res) {
-    if (!isAuthRequired()) return true;
-    const record = verifyKey(extractPresentedKey(req.headers));
-    if (!record) {
-        sendJson(res, 401, { ok: false, error: 'برای این عملیات یک کلید API معتبر لازم است' });
-        return false;
-    }
-    touchKey(record);
-    return true;
-}
 
 async function handleApiKeysCreate(req, res) {
     let payload = {};
@@ -1022,7 +1011,6 @@ function createServer() {
                 return handleApiModels(req, res, url);
             }
             if (req.method === 'POST' && pathname === '/api/health/model') {
-                if (!requireApiKey(req, res)) return;
                 return handleApiModelCheck(req, res);
             }
             if (pathname === '/api/keys' && req.method === 'GET') {
