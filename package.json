@@ -1,13 +1,22 @@
 {
   "name": "claude-code-opencode-proxy",
-  "version": "1.0.0",
-  "description": "Local proxy that adapts Claude Code requests to opencode.ai",
+  "version": "2.0.0",
+  "description": "Local proxy that adapts Claude Code and OpenAI clients to the OpenCode v2 free tier",
   "main": "proxy.js",
   "scripts": {
     "start": "node proxy.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test"
   },
-  "keywords": [],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "keywords": [
+    "opencode",
+    "claude-code",
+    "proxy",
+    "anthropic",
+    "openai"
+  ],
   "author": "",
   "license": "ISC",
   "type": "commonjs"
