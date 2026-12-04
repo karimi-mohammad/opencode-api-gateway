@@ -141,7 +141,11 @@ function collectBody(req, limit = MAX_BODY_BYTES) {
         req.on('end', () => {
             if (settled) return;
             settled = true;
-            resolve(Buffer.concat(chunks));
+            const body = Buffer.concat(chunks);
+            if (req.__traceId && shouldCaptureBodies()) {
+                trace.update(req.__traceId, { requestPreview: previewBody(body, 2000) });
+            }
+            resolve(body);
         });
         req.on('error', fail);
         req.on('aborted', () => fail(Object.assign(new Error('Client aborted the request'), { statusCode: 400 })));
@@ -301,15 +305,15 @@ async function handleAnthropic(req, res, requestId) {
     const toolNameMap = finalizeChatBody(openaiBody, { modelMeta });
     const serialized = JSON.stringify(openaiBody);
 
-    const traceId = logging ? trace.begin({
-        method: req.method,
-        path: '/v1/messages',
-        kind: 'anthropic',
-        requestedModel: body.model || null,
-        model,
-        streaming: body.stream !== false,
-        requestPreview: captureBodies ? previewBody(bodyBuffer, 2000) : ''
-    }) : null;
+    const traceId = req.__traceId || null;
+    if (traceId) {
+        trace.update(traceId, {
+            kind: 'anthropic',
+            requestedModel: body.model || null,
+            model,
+            streaming: body.stream !== false
+        });
+    }
 
     if (logging) logEvent('info', 'request_body', {
         requestId,
@@ -582,15 +586,15 @@ async function handleOpenAI(req, res, requestId) {
     const wantsStream = body.stream === true;
     body.model = model;
 
-    const traceId = logging ? trace.begin({
-        method: req.method,
-        path: '/v1/chat/completions',
-        kind: 'openai',
-        requestedModel,
-        model,
-        streaming: wantsStream,
-        requestPreview: captureBodies ? previewBody(bodyBuffer, 2000) : ''
-    }) : null;
+    const traceId = req.__traceId || null;
+    if (traceId) {
+        trace.update(traceId, {
+            kind: 'openai',
+            requestedModel,
+            model,
+            streaming: wantsStream
+        });
+    }
 
     const toolNameMap = finalizeChatBody(body, { modelMeta });
     const serialized = JSON.stringify(body);
@@ -822,15 +826,14 @@ async function handleApiModelCheck(req, res) {
     };
     finalizeChatBody(body, { modelMeta });
 
-    const traceId = isLoggingEnabled() ? trace.begin({
-        method: 'POST',
-        path: '/api/health/model',
-        kind: 'test',
-        requestedModel: payload.model || null,
-        model,
-        streaming: true,
-        requestPreview: shouldCaptureBodies() ? JSON.stringify(body).slice(0, 2000) : ''
-    }) : null;
+    const traceId = req.__traceId || null;
+    if (traceId) {
+        trace.update(traceId, {
+            kind: 'test',
+            requestedModel: payload.model || null,
+            model
+        });
+    }
 
     const started = Date.now();
     const result = await callUpstream({ body: JSON.stringify(body) });
@@ -902,6 +905,76 @@ async function handleApiModelCheck(req, res) {
 // Server
 // ---------------------------------------------------------------------------
 
+const TRACE_RESPONSE_BYTES = 4000;
+
+/**
+ * Record every inbound request (including 404/405/401 and static pages).
+ * The panel's own log polling is skipped to avoid a feedback loop, and the
+ * key-creation response is never captured because it contains the secret.
+ */
+function attachHttpTrace(req, res, pathname, startedAt) {
+    if (pathname === '/api/logs' || !isLoggingEnabled()) return null;
+
+    const sensitive = pathname === '/api/keys' && req.method === 'POST';
+    const capture = shouldCaptureBodies() && !sensitive;
+    const id = trace.begin({
+        method: req.method,
+        path: pathname,
+        kind: 'http',
+        requestPreview: '',
+        streaming: false
+    });
+    req.__traceId = id;
+
+    if (sensitive) {
+        trace.update(id, { responsePreview: '[پاسخ شامل کلید API است و ثبت نشد]' });
+    }
+
+    const finishTrace = () => {
+        const current = trace.get(id);
+        if (!current) return;
+        const body = capture ? Buffer.concat(chunks).toString('utf8').slice(0, 2000) : '';
+        trace.finish(id, {
+            status: res.headersSent ? res.statusCode : 499,
+            latencyMs: Date.now() - startedAt,
+            responsePreview: current.responsePreview || body
+        });
+    };
+
+    const chunks = [];
+    let size = 0;
+    let full = false;
+
+    if (capture) {
+        const take = (chunk) => {
+            if (full || chunk === undefined || chunk === null) return;
+            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+            if (size >= TRACE_RESPONSE_BYTES) { full = true; return; }
+            chunks.push(buffer);
+            size += buffer.length;
+            if (size >= TRACE_RESPONSE_BYTES) full = true;
+        };
+
+        const originalWrite = res.write;
+        const originalEnd = res.end;
+        res.write = function (chunk, ...rest) {
+            take(chunk);
+            return originalWrite.call(this, chunk, ...rest);
+        };
+        res.end = function (chunk, ...rest) {
+            take(chunk);
+            return originalEnd.call(this, chunk, ...rest);
+        };
+    }
+
+    res.on('finish', finishTrace);
+    res.on('close', () => {
+        const current = trace.get(id);
+        if (current?.pending) finishTrace();
+    });
+    return id;
+}
+
 function createServer() {
     ensureLogDir();
     rotateLogIfNeeded();
@@ -915,6 +988,7 @@ function createServer() {
             return sendJson(res, 400, { error: 'Invalid URL' });
         }
         const pathname = url.pathname;
+        attachHttpTrace(req, res, pathname, Date.now());
 
         // Dashboard probes would otherwise flood the request log.
         const isProbe = pathname === '/' || pathname === '/health' || pathname.startsWith('/api/');

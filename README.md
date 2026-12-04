@@ -110,11 +110,21 @@ free-model check. Stored in `data/settings.json` and editable in the dashboard
 
 ## Request log
 
-The dashboard keeps the last 200 requests in memory (method, path, requested →
-used model, status, latency, output tokens, request preview and response text).
-Switch it off in the panel; body capture can be disabled independently. Error
-events still go to `logs/proxy.log`. Restarting the proxy clears the in-memory
-list.
+The dashboard records the last 200 inbound requests to the proxy port — every
+route, including model-list calls, 401/404/405 responses and handler errors, not
+just chat requests. Each entry has method, path, requested → used model, status,
+latency, output tokens, request preview and response text.
+
+Two deliberate exceptions:
+
+- `GET/DELETE /api/logs` is not recorded, otherwise the panel's own polling
+  would feed on itself.
+- `POST /api/keys` is recorded, but its response body (which contains the new
+  secret) is replaced with a marker.
+
+Switch logging off in the panel; body capture can be disabled independently.
+Error events still go to `logs/proxy.log`. Restarting the proxy clears the
+in-memory list.
 
 ## API keys
 
