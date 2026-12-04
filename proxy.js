@@ -1014,8 +1014,8 @@ function createServer() {
             if (req.method === 'GET' && pathname === '/api/health') {
                 return handleApiHealth(req, res);
             }
+            // Upstream reachability is a read-only probe and stays open like /api/health.
             if (req.method === 'GET' && pathname === '/api/health/upstream') {
-                if (!requireApiKey(req, res)) return;
                 return handleApiUpstream(req, res);
             }
             if (req.method === 'GET' && pathname === '/api/models') {
@@ -1073,8 +1073,9 @@ function createServer() {
                 return sendJson(res, 200, { ok: true });
             }
             // API-key gate: active only after the first key exists, so a fresh install
-// stays usable. Keys are local; upstream still uses the shared public identity.
-            if (pathname.startsWith('/v1/') && isAuthRequired()) {
+// stays usable. The model catalogue is public; chat and token counting are not.
+// Keys are local; upstream still uses the shared public identity.
+            if (pathname.startsWith('/v1/') && pathname !== LOCAL_MODELS_PATH && isAuthRequired()) {
                 const record = verifyKey(extractPresentedKey(req.headers));
                 if (!record) {
                     logEvent('warn', 'auth_rejected', { requestId, pathname });
