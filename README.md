@@ -140,13 +140,19 @@ upstream request.
 All settings use the `CCOP_` prefix so unrelated environment variables on the
 machine cannot change this proxy. `PORT` and `PROXY_PORT` remain for convenience.
 
+Settings are read from the process environment, and a `.env` file next to
+`proxy.js` is parsed at startup (real environment variables always win). Numeric
+values are validated: a typo aborts startup instead of silently disabling the
+setting it was meant to configure.
+
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `3001` | Local listen port |
 | `CCOP_HOST` | `127.0.0.1` | Bind address |
 | `CCOP_MODEL` | `mimo-v2.6-flash-free` | Default upstream model |
 | `CCOP_MAX_TOKENS` | `32000` | Cap when the client sends none |
-| `CCOP_PROXY_URL` | `http://127.0.0.1:22213` | Egress proxy; `none` for direct |
+| `CCOP_CLIENT` | `cli` | Client token inside the upstream UA |
+| `CCOP_PROXY_URL` | `http://127.0.0.1:22211` | Egress proxy; `none` for direct |
 | `CCOP_BASE_URL` | `https://opencode.ai` | Upstream origin |
 | `CCOP_CHAT_PATH` | `/inference/v1/chat/completions` | Upstream chat path |
 | `CCOP_MODELS_PATH` | `/zen/v1/models` | Catalogue path |
@@ -156,8 +162,10 @@ machine cannot change this proxy. `PORT` and `PROXY_PORT` remain for convenience
 | `CCOP_OVERLOAD_ATTEMPTS` | `8` | Retries for `429 … overloaded` |
 | `CCOP_SESSION_TTL_MS` | `1800000` | Stable session lifetime |
 | `CCOP_DATA_DIR` | `./data` | Keys and settings |
+| `CCOP_MAX_BODY_BYTES` | `33554432` | Largest accepted request body |
 | `CCOP_MAX_TRACE_BODY` | `524288` | Body bytes kept in the panel log |
 | `CCOP_LOG_MAX_BYTES` | `5242880` | Log rotation threshold |
+| `CCOP_ENV_FILE` | `./.env` | Alternative env file to load |
 
 See [`.env.example`](.env.example) for a copy-paste template.
 

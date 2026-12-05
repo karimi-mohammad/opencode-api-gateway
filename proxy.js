@@ -15,6 +15,8 @@ const {
     LOG_DIR,
     LOG_FILE,
     LOG_MAX_BYTES,
+    MAX_BODY_BYTES,
+    MAX_TRACE_BODY,
     PROXY_URL
 } = require('./lib/config');
 const {
@@ -54,7 +56,6 @@ const { DASHBOARD_HTML } = require('./lib/ui');
 
 const SERVICE = 'opencode-proxy';
 const VERSION = require('./package.json').version;
-const MAX_BODY_BYTES = Number(process.env.CCOP_MAX_BODY_BYTES || 32 * 1024 * 1024);
 const LOCAL_MODELS_PATH = '/v1/models';
 
 // ---------------------------------------------------------------------------
@@ -982,7 +983,6 @@ async function handleApiModelCheck(req, res) {
 // ---------------------------------------------------------------------------
 
 const TRACE_RESPONSE_BYTES = 20000;
-const MAX_TRACE_BODY = Number(process.env.CCOP_MAX_TRACE_BODY || 512 * 1024);
 const MAX_DUMP_BODY = 5 * 1024 * 1024;
 
 /**
