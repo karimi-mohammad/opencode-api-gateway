@@ -1,14 +1,40 @@
 {
-  "name": "claude-code-opencode-proxy",
-  "version": "1.0.0",
-  "description": "Local proxy that adapts Claude Code requests to opencode.ai",
+  "name": "opencode-api-gateway",
+  "version": "2.0.0",
+  "description": "Local API gateway that adapts Claude Code and Qoder (Anthropic/OpenAI) to the OpenCode v2 free tier",
   "main": "proxy.js",
   "scripts": {
     "start": "node proxy.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test tests/fingerprint.test.js tests/keys.test.js tests/session.test.js tests/settings.test.js tests/stream.test.js tests/transform.test.js"
   },
-  "keywords": [],
-  "author": "",
+  "engines": {
+    "node": ">=18.17"
+  },
+  "keywords": [
+    "opencode",
+    "claude-code",
+    "qoder",
+    "api-gateway",
+    "proxy",
+    "anthropic",
+    "openai"
+  ],
+  "author": "Mohammad Karimi",
   "license": "ISC",
-  "type": "commonjs"
+  "type": "commonjs",
+  "files": [
+    "proxy.js",
+    "lib/",
+    "docs/",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/karimi-mohammad/opencode-api-gateway.git"
+  },
+  "bugs": {
+    "url": "https://github.com/karimi-mohammad/opencode-api-gateway/issues"
+  },
+  "homepage": "https://github.com/karimi-mohammad/opencode-api-gateway#readme"
 }

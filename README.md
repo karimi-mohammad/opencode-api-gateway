@@ -1,59 +1,308 @@
-# claude-code-opencode-proxy
+# OpenCode API Gateway
 
-Local HTTP proxy that accepts Claude Code-style Anthropic requests and forwards them to `opencode.ai` after rewriting the payload and headers.
+A local, dependency-free HTTP gateway that makes **Claude Code** and **Qoder**
+work against the **OpenCode v2 free tier** — and speaks OpenAI Chat Completions
+for any other tool that can point at a custom base URL.
 
-## What it does
+It is not a generic LLM router: it is a compatibility layer. Upstream gates
+requests on the TLS ClientHello, client identity, session shape, a mandatory
+`<env>` system marker, specific tool definitions and a handful of reserved tool
+names. This gateway reproduces all of that and adapts the responses back to the
+Anthropic/OpenAI shape the caller expects.
 
-- Exposes `POST /v1/messages`
-- Exposes `POST /v1/chat/completions`
-- Exposes `GET /v1/models`
-- Exposes `GET /health`
-- Logs incoming requests to `logs/proxy.log` at runtime
-- Overrides every incoming model to `mimo-v2.5-free`
-- Forwards caller auth headers upstream so the target service can see the API key from the client
+```
+Claude Code ─┐
+Qoder ───────┼─► 127.0.0.1:3001 ─► rewrite + fingerprint ─► opencode.ai/inference/v1
+OpenAI SDK ──┘        │                                          (free lane)
+                      └─ dashboard, request log, model map, API keys
+```
+
+## Supported clients
+
+| Client | Endpoint | Validated |
+| --- | --- | --- |
+| **Claude Code** | `POST /v1/messages` | Yes — 186 tools incl. MCP, 335 KB payload |
+| **Qoder** | `POST /v1/messages` | Yes — 29 tools, 99 KB payload |
+| OpenAI SDK / compatible tools | `POST /v1/chat/completions` | Streaming and non-streaming |
+
+Both Anthropic clients are validated end-to-end, including tool calls, parallel
+tool calls, tool results and multi-turn history. Any other Anthropic- or
+OpenAI-shaped client should work, but is not covered by tests yet — see
+[`docs/adding-a-client.md`](docs/adding-a-client.md).
+
+## Features
+
+- Anthropic Messages ↔ OpenAI Chat Completions conversion (tools, tool results,
+  images, usage, stop reasons)
+- Streaming with correct Anthropic SSE events, parallel tool-call blocks and
+  UTF-8-safe chunk parsing
+- OpenCode v2 fingerprint: endpoint, user agent, session headers, stable
+  `ses_…` session, `<env>` marker, `read`/`shell` tools, Bun TLS cipher list
+- Tool-name gate neutralisation with transparent restore on the response
+- Model mapping (exact or `*` prefix) with targets chosen from the live catalogue
+- Optional API keys for the chat endpoints (SHA-256 at rest)
+- Request log with headers, query params, client body, upstream URL, upstream
+  headers, exact upstream body and the response — plus full dumps of failures
+- Dashboard with local proxy, upstream and model checks (manual only)
+- No runtime dependencies; Node.js built-ins only
 
 ## Requirements
 
-- Node.js 18+
-- A running upstream proxy on `127.0.0.1:22213` that can reach `opencode.ai`
+- Node.js **18.17+** (developed on Node 24)
+- Outbound access to `opencode.ai`
+- Optional: a local HTTP proxy (for machines that need one), e.g.
+  `http://127.0.0.1:22211`
 
-## Run
+## Install and run
 
 ```bash
+git clone https://github.com/karimi-mohammad/opencode-api-gateway.git
+cd opencode-api-gateway
 npm start
 ```
 
-Optional environment variables:
-
-- `PORT` sets the local HTTP port, default `3001`
-- `PROXY_PORT` sets the upstream tunnel port, default `22213`
-
-Example:
-
-```bash
-PORT=3001 PROXY_PORT=22213 npm start
-```
-
-On Windows PowerShell:
+Then open <http://127.0.0.1:3001/> for the dashboard.
 
 ```powershell
-$env:PORT = 3001
-$env:PROXY_PORT = 22213
+# Windows, with a local egress proxy
+$env:CCOP_PROXY_URL = "http://127.0.0.1:22211"
 npm start
+```
+
+## Client setup
+
+### Claude Code
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:3001
+export ANTHROPIC_AUTH_TOKEN=sk-ccop-...   # only needed after creating a key
+```
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:3001"
+$env:ANTHROPIC_AUTH_TOKEN = "sk-ccop-..."
+```
+
+### Qoder
+
+Point Qoder's Anthropic/Claude-compatible provider at
+`http://127.0.0.1:3001` and use any non-empty key (or a generated
+`sk-ccop-…` once keys are enabled). Qoder sends `claude-sonnet-4`; map it to a
+free model in the dashboard if you want to pin a specific one.
+
+### OpenAI SDK
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:3001/v1", api_key="sk-ccop-...")
+print(client.chat.completions.create(model="anything", messages=[{"role": "user", "content": "hi"}]))
 ```
 
 ## Endpoints
 
-- `GET /health` returns a simple health response
-- `GET /v1/models` returns the advertised model list
-- `POST /v1/messages` accepts Anthropic-compatible payloads
-- `POST /v1/chat/completions` accepts OpenAI-style payloads
+| Method | Path | Purpose | Auth |
+| --- | --- | --- | --- |
+| POST | `/v1/messages` | Anthropic Messages (Claude Code, Qoder) | key |
+| POST | `/v1/chat/completions` | OpenAI Chat Completions | key |
+| POST | `/v1/messages/count_tokens` | Approximate token count | key |
+| GET | `/v1/models` | Live model catalogue | public |
+| GET | `/` | Dashboard | public |
+| GET | `/health` | Liveness | public |
+| GET | `/api/health`, `/api/health/upstream` | Dashboard probes | public |
+| GET | `/api/models` | Catalogue for the panel | public |
+| POST | `/api/health/model` | Model test (real completion) | public |
+| GET/POST | `/api/keys` | List / create keys | public (loopback) |
+| DELETE | `/api/keys/:id` | Revoke a key | public (loopback) |
+| GET/POST | `/api/settings` | Logging and model map | public (loopback) |
+| POST/DELETE | `/api/model-map` | Add / remove a mapping | public (loopback) |
+| GET/DELETE | `/api/logs` | Request log / clear | public (loopback) |
 
-## Logging
+“key” means a key is required **once at least one key exists**. `/api/*` is
+loopback-only by default and intentionally not keyed, because it is the panel
+that manages the keys.
 
-Runtime logs are written to `logs/proxy.log`. The file is ignored by git so request data and upstream responses are not committed.
+## Dashboard
 
-## Notes
+`GET /` serves a small RTL Persian dashboard (no build step, no external assets):
 
-- The proxy is designed for local use.
-- Do not commit API keys, tokens, or generated logs.
+- **Local proxy** — uptime, port, default model
+- **OpenCode server** — models catalogue through the configured tunnel
+- **Model test** — one tiny real completion, status/latency/text
+- **Endpoints and keys** — copyable URLs, key creation and revocation
+- **Request log** — every inbound request with full detail (see below)
+- **Settings** — logging switches, model mapping with targets from the live list
+
+Health and model checks run **only when you click**; opening the panel sends no
+upstream request.
+
+## Configuration
+
+All settings use the `CCOP_` prefix so unrelated environment variables on the
+machine cannot change this proxy. `PORT` and `PROXY_PORT` remain for convenience.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `3001` | Local listen port |
+| `CCOP_HOST` | `127.0.0.1` | Bind address |
+| `CCOP_MODEL` | `mimo-v2.6-flash-free` | Default upstream model |
+| `CCOP_MAX_TOKENS` | `32000` | Cap when the client sends none |
+| `CCOP_PROXY_URL` | `http://127.0.0.1:22213` | Egress proxy; `none` for direct |
+| `CCOP_BASE_URL` | `https://opencode.ai` | Upstream origin |
+| `CCOP_CHAT_PATH` | `/inference/v1/chat/completions` | Upstream chat path |
+| `CCOP_MODELS_PATH` | `/zen/v1/models` | Catalogue path |
+| `CCOP_UA` | `opencode/latest/2.0.26/cli` | Client identity sent upstream |
+| `CCOP_TIMEOUT_MS` | `180000` | Upstream response timeout |
+| `CCOP_TUNNEL_TIMEOUT_MS` | `20000` | Proxy CONNECT timeout |
+| `CCOP_OVERLOAD_ATTEMPTS` | `8` | Retries for `429 … overloaded` |
+| `CCOP_SESSION_TTL_MS` | `1800000` | Stable session lifetime |
+| `CCOP_DATA_DIR` | `./data` | Keys and settings |
+| `CCOP_MAX_TRACE_BODY` | `524288` | Body bytes kept in the panel log |
+| `CCOP_LOG_MAX_BYTES` | `5242880` | Log rotation threshold |
+
+See [`.env.example`](.env.example) for a copy-paste template.
+
+## API keys
+
+Keys are optional: while the store is empty the proxy accepts every request.
+Creating the first key protects `POST /v1/messages`,
+`POST /v1/chat/completions` and `POST /v1/messages/count_tokens`; requests
+without a valid key get `401`. Model catalogue, health probes and the dashboard
+stay public.
+
+- Create/list/revoke in the dashboard or via `/api/keys`.
+- The plaintext (`sk-ccop-…`) is shown **once**; only its SHA-256 digest is
+  stored in `data/keys.json`.
+- Clients may send `Authorization: Bearer …` or `x-api-key`.
+- Keys only gate the local proxy. Upstream still uses the shared keyless
+  `Bearer public` identity, so every local key shares the same free-tier quota.
+
+## Model mapping
+
+Map a caller model to a free upstream model. Exact names win; a trailing `*`
+matches by prefix:
+
+| From | To |
+| --- | --- |
+| `claude-sonnet-5` | `mimo-v2.6-flash-free` |
+| `claude-*` | `deepseek-v4.1-flash-free` |
+
+Mappings apply to both endpoints, before the free-model check. Targets are
+picked from the live `/zen/v1/models` catalogue in the dashboard. Stored in
+`data/settings.json`.
+
+## Request log and failed dumps
+
+Every inbound request to the proxy port is recorded (except `GET/DELETE
+/api/logs`, which would feed on itself). Each entry carries:
+
+- method, path, status, latency, output tokens
+- all client headers (`authorization`, `x-api-key`, `cookie` → `[REDACTED]`)
+- query parameters
+- client body up to 512 KB
+- the exact upstream URL, headers and body (after mapping, tool injection and
+  `<env>`)
+- response text up to 16 KB (chat responses as text, not raw SSE)
+- declared tool names, `tool_choice`, body size
+
+Any upstream failure is also written **in full** to
+`logs/failed/<timestamp>-<requestId>.json`, and the panel links the file.
+`POST /api/keys` responses are redacted because they contain a secret.
+
+Logging can be switched off, and body capture independently.
+
+## OpenCode v2 compatibility
+
+The free lane rejects requests that do not look like the OpenCode CLI. All of
+the following are applied by the gateway; removing one turns the response into
+`403 FreeTierError` or `429 FreeUsageLimitError`:
+
+| Gate | What the gateway does |
+| --- | --- |
+| TLS ClientHello | Sends the 17-cipher Bun/BoringSSL list via Node `ciphers`; OpenSSL's default list is refused |
+| Endpoint | `/inference/v1/chat/completions` (`/zen/v1` is the old lane) |
+| Client identity | `opencode/latest/2.0.26/cli`, `x-opencode-client`, no `x-opencode-request` |
+| Session | One stable `ses_<12 hex><14 base62>`; also sends `x-opencode-session-id`, `x-session-affinity`, `x-session-id` |
+| System prompt | Appends the CLI `<env>` block without replacing the caller's prompt |
+| Fingerprint tools | Declares `read` and `shell` with the CLI's exact descriptions and schemas |
+| Streaming | Always `stream: true` upstream; non-stream callers get an aggregate |
+| Load shedding | Retries `429 … overloaded` up to 8 times with backoff; drops a spent session |
+
+### Tool-name gates (live-probed 2026-12-04)
+
+Some names are rejected for reasons unrelated to schema. They travel under an
+alias and the caller's spelling is restored on the response:
+
+| Rule | Observed behaviour | Alias |
+| --- | --- | --- |
+| Exact `Edit` | 429; `edit`, `EditX`, `Write`, `MultiEdit` pass | `edit_client` |
+| Name contains `run_code` | 429; `browser_run`, `browser_run_script` pass | `run_script` |
+| `ReportFindings` + `ScheduleWakeup` together | 429; each alone passes | `report_findings_client`, `schedule_wakeup_client` |
+| Name contains `terminal` | 429 | `run_command` |
+| `read`/`shell` case variants (e.g. `Read`) | 429 | `read_client` |
+
+Other known upstream responses:
+
+- old client UA (`opencode/1.18.x`) → `426 UpgradeRequired`
+- paid/unknown model under `Bearer public` → `400 Model is unavailable`
+- `tool_choice: "none"` → `403 FreeTierError` (the gateway never sends it)
+
+## Adding another client
+
+If a new tool fails with 429 while others work, the cause is almost always in
+the **body** (tools, tool choice, history), not the headers: the gateway
+rebuilds all upstream headers itself. The full reproduction and bisect procedure
+lives in [`docs/adding-a-client.md`](docs/adding-a-client.md) — it explains which
+file to change, how to find the offending tool, and how to verify the fix.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| `429 FreeUsageLimitError` with one client only | A tool-name/schema gate — see the doc above |
+| `429` with every client | Free-lane quota or rate limit; wait for the window to reset |
+| `400 Model is unavailable` | A paid/unknown model was requested; map it to a free one |
+| `426 UpgradeRequired` | Stale user agent; update `CCOP_UA` |
+| `502 Bad Gateway` | Egress proxy down or wrong `CCOP_PROXY_URL` |
+| `401` after creating a key | Client is not sending `Authorization`/`x-api-key` |
+| Panel shows no data | Open the browser console; the inline script is generated from `lib/ui.js` |
+| Repeated `/api/health/upstream` entries | A stale browser tab still running an old build; close it |
+
+## Security
+
+- Binds to `127.0.0.1` by default. Do not expose the port publicly.
+- Keys are hashed at rest, but the dashboard/API are intentionally unkeyed on
+  loopback because they manage the keys.
+- The request log contains prompts, code and tool output — keep `logs/` local;
+  it is git-ignored.
+- TLS verification is always enabled, even if the parent environment sets
+  `NODE_TLS_REJECT_UNAUTHORIZED=0`.
+
+## Tests
+
+```bash
+npm test
+```
+
+42 tests cover transform, fingerprint/aliasing, streaming (parallel tool calls,
+UTF-8 splits, usage), session encoding, keys and settings.
+
+## Project layout
+
+```
+proxy.js              HTTP server, routes, handlers, dashboard API
+lib/config.js         env (CCOP_*), constants, cipher list
+lib/upstream.js       CONNECT tunnel, TLS identity, session, retries, catalogue
+lib/fingerprint.js    read/shell tools, <env>, tool-name gates and aliases
+lib/transform.js      Anthropic ↔ OpenAI, model resolution, limits
+lib/stream.js         SSE parser, Anthropic writer, aggregation
+lib/keys.js           API keys (SHA-256 at rest)
+lib/settings.js       logging switches + model map
+lib/trace.js          in-memory request log ring buffer
+lib/ui.js             dashboard HTML/JS (generated template — see docs)
+tests/                node:test suites
+docs/                 adding a client, publishing
+```
+
+## License
+
+ISC — see [LICENSE](LICENSE).
