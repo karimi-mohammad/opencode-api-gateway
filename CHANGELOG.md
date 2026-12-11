@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Fixed the dashboard "test model" button killing the whole server: the handler
+  referenced an undefined `requestId`, and the router never awaited async
+  handlers, so a failing upstream surfaced as an unhandled rejection and Node
+  exited. Requests are now awaited inside the router's `try/catch`, the handler
+  receives its request id, and a last-resort `unhandledRejection` logger keeps
+  the proxy alive.
+- The model test now handles a JSON upstream answer (and a truncated one)
+  instead of assuming SSE.
+
 ## 2.0.0 — 2026-12-04
 
 First public, client-oriented release.
