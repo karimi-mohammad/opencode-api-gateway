@@ -871,7 +871,7 @@ async function handleApiModels(req, res, url) {
     });
 }
 
-async function handleApiModelCheck(req, res) {
+async function handleApiModelCheck(req, res, requestId = null) {
     let payload = {};
     try {
         payload = readJson(await collectBody(req, 1024 * 1024));
@@ -883,9 +883,12 @@ async function handleApiModelCheck(req, res) {
     const model = resolveModel(payload.model, models);
     const modelMeta = models?.find((entry) => entry.id === model);
 
+    const prompt = typeof payload.prompt === 'string' && payload.prompt.trim()
+        ? payload.prompt.slice(0, 4000)
+        : 'Reply with the single word: pong';
     const body = {
         model,
-        messages: [{ role: 'user', content: payload.prompt || 'Reply with the single word: pong' }],
+        messages: [{ role: 'user', content: prompt }],
         max_tokens: 32
     };
     finalizeChatBody(body, { modelMeta });
@@ -950,9 +953,27 @@ async function handleApiModelCheck(req, res) {
         result.res.on('data', (chunk) => chunks.push(chunk));
         result.res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
         result.res.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        result.res.on('error', () => resolve(Buffer.concat(chunks).toString('utf8')));
     });
 
-    const aggregated = aggregateStream(text);
+    const contentType = String(result.res.headers?.['content-type'] || '');
+    let aggregated;
+    if (contentType.includes('application/json')) {
+        // A JSON answer still has to be parsed defensively: a truncated body
+        // must fail this one test, never the process.
+        try {
+            aggregated = aggregateJsonChoice(JSON.parse(text));
+        } catch {
+            aggregated = {
+                text,
+                tools: [],
+                finishReason: 'error',
+                usage: { input_tokens: 0, output_tokens: 0 }
+            };
+        }
+    } else {
+        aggregated = aggregateStream(text);
+    }
     logEvent('info', 'model_check_ok', {
         model,
         statusCode: result.statusCode,
@@ -1096,18 +1117,22 @@ function createServer() {
             if (req.method === 'GET' && pathname === '/health') {
                 return sendJson(res, 200, { status: 'ok', service: SERVICE, version: VERSION, model: DEFAULT_MODEL });
             }
+            // Handlers below are async: they must be awaited, otherwise a
+            // rejection escapes this try/catch and Node exits on the
+            // unhandled rejection. That is what used to kill the server when
+            // the model test hit a failing upstream.
             if (req.method === 'GET' && pathname === '/api/health') {
-                return handleApiHealth(req, res);
+                return await handleApiHealth(req, res);
             }
             // Upstream reachability is a read-only probe and stays open like /api/health.
             if (req.method === 'GET' && pathname === '/api/health/upstream') {
-                return handleApiUpstream(req, res);
+                return await handleApiUpstream(req, res);
             }
             if (req.method === 'GET' && pathname === '/api/models') {
-                return handleApiModels(req, res, url);
+                return await handleApiModels(req, res, url);
             }
             if (req.method === 'POST' && pathname === '/api/health/model') {
-                return handleApiModelCheck(req, res);
+                return await handleApiModelCheck(req, res, requestId);
             }
             if (pathname === '/api/keys' && req.method === 'GET') {
                 return sendJson(res, 200, {
@@ -1117,7 +1142,7 @@ function createServer() {
                 });
             }
             if (pathname === '/api/keys' && req.method === 'POST') {
-                return handleApiKeysCreate(req, res);
+                return await handleApiKeysCreate(req, res);
             }
             if (req.method === 'DELETE' && /^\/api\/keys\/[^/]+$/.test(pathname)) {
                 return handleApiKeysDelete(res, decodeURIComponent(pathname.split('/').pop()));
@@ -1168,18 +1193,18 @@ function createServer() {
                 touchKey(record);
             }
             if (req.method === 'GET' && pathname === LOCAL_MODELS_PATH) {
-                return handleModelList(req, res);
+                return await handleModelList(req, res);
             }
             if (req.method === 'POST' && pathname === '/v1/messages/count_tokens') {
-                return handleCountTokens(req, res);
+                return await handleCountTokens(req, res);
             }
             if (pathname === '/v1/messages' || pathname === '/v1/chat/completions') {
                 if (req.method !== 'POST') {
                     res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'POST' });
                     return res.end(JSON.stringify({ error: 'Method Not Allowed' }));
                 }
-                if (pathname === '/v1/messages') return handleAnthropic(req, res, requestId);
-                return handleOpenAI(req, res, requestId);
+                if (pathname === '/v1/messages') return await handleAnthropic(req, res, requestId);
+                return await handleOpenAI(req, res, requestId);
             }
 
             logEvent('warn', 'not_found', { requestId, pathname, method: req.method });
@@ -1217,6 +1242,18 @@ function startServer() {
 }
 
 if (require.main === module) {
+    // A stray rejection anywhere must not take the local proxy down; the
+    // request that caused it already answers (or times out) on its own.
+    process.on('unhandledRejection', (reason) => {
+        try {
+            logEvent('error', 'unhandled_rejection', {
+                message: reason instanceof Error ? reason.message : String(reason),
+                stack: reason instanceof Error ? reason.stack : undefined
+            });
+        } catch {
+            // Never throw from the crash guard.
+        }
+    });
     startServer();
 }
 
