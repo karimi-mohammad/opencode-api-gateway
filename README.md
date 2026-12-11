@@ -130,10 +130,42 @@ that manages the keys.
 - **Model test** — one tiny real completion, status/latency/text
 - **Endpoints and keys** — copyable URLs, key creation and revocation
 - **Request log** — every inbound request with full detail (see below)
-- **Settings** — logging switches, model mapping with targets from the live list
+- **Settings** — panel/console logging switches, model mapping with targets
+  from the live list, and the 429 rotation hook
 
 Health and model checks run **only when you click**; opening the panel sends no
 upstream request.
+
+### Log output
+
+Two independent switches:
+
+- **Request log** (`logging`) — record requests in the dashboard and log file.
+  Turning it off keeps error lines in `logs/proxy.log` but records nothing else.
+- **Console echo** (`consoleLogging`) — print log lines to the terminal. The
+  log file is always written; this only controls the process output. Set
+  `QUIET=1` to silence the process regardless of the setting.
+
+### 429 rotation hook
+
+When the upstream answers `429`, the proxy can call your own endpoint once to
+rotate the egress:
+
+- Set **آدرس هوک** to an absolute `http(s)://` URL and a cooldown in seconds in
+  the dashboard, then save. Leaving it empty disables the hook. Default: **5**
+  seconds.
+- The proxy sends a plain `GET` to that URL, fire-and-forget, on the first `429`.
+- The cooldown gates **the hook only**. Normal proxying is never paused or
+  delayed while it runs: every request keeps flowing to the upstream as usual,
+  retries included. The window just decides whether the next `429` may send
+  another rotation `GET`.
+- During the window further `429`s send **no** request; once it expires the next
+  `429` calls the hook again. A hook that fails still waits out the same window,
+  so a broken endpoint is never hammered.
+- **آزمایش هوک** fires it immediately (bypassing the cooldown) so you can verify
+  the endpoint, and shows the returned status code.
+
+Stored in `data/settings.json` next to the other panel settings.
 
 ## Configuration
 
@@ -291,8 +323,9 @@ file to change, how to find the offending tool, and how to verify the fix.
 npm test
 ```
 
-42 tests cover transform, fingerprint/aliasing, streaming (parallel tool calls,
-UTF-8 splits, usage), session encoding, keys and settings.
+61 tests cover transform, fingerprint/aliasing, streaming (parallel tool calls,
+UTF-8 splits, usage), session encoding, keys, settings, the HTTP server, and the
+429 rotation hook (cooldown, failures, dashboard API).
 
 ## Project layout
 
@@ -304,7 +337,8 @@ lib/fingerprint.js    read/shell tools, <env>, tool-name gates and aliases
 lib/transform.js      Anthropic ↔ OpenAI, model resolution, limits
 lib/stream.js         SSE parser, Anthropic writer, aggregation
 lib/keys.js           API keys (SHA-256 at rest)
-lib/settings.js       logging switches + model map
+lib/settings.js       logging switches, model map, 429 rotation hook
+lib/rotation.js       rotation hook call + cooldown
 lib/trace.js          in-memory request log ring buffer
 lib/ui.js             dashboard HTML/JS (generated template — see docs)
 tests/                node:test suites

@@ -5,7 +5,7 @@
   "main": "proxy.js",
   "scripts": {
     "start": "node proxy.js",
-    "test": "node --test tests/fingerprint.test.js tests/keys.test.js tests/session.test.js tests/settings.test.js tests/stream.test.js tests/transform.test.js tests/server.test.js"
+    "test": "node --test tests/fingerprint.test.js tests/keys.test.js tests/session.test.js tests/settings.test.js tests/stream.test.js tests/transform.test.js tests/server.test.js tests/rotation.test.js tests/rotation-integration.test.js tests/upstream-429.test.js"
   },
   "engines": {
     "node": ">=18.17"

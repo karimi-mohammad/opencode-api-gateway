@@ -15,7 +15,9 @@ test('defaults keep logging on with no mappings', () => {
     const current = settings.getSettings();
     assert.strictEqual(current.logging, true);
     assert.strictEqual(current.captureBodies, true);
+    assert.strictEqual(current.consoleLogging, true);
     assert.deepStrictEqual(current.modelMap, []);
+    assert.strictEqual(current.rotationHook.url, '');
 });
 
 test('an exact mapping wins over the default model', () => {
@@ -59,6 +61,35 @@ test('mappings can be removed and invalid input is rejected', () => {
 
     const rejected = settings.addModelMapping('', 'mimo-v2.6-flash-free');
     assert.strictEqual(rejected.ok, false);
+});
+
+test('console logging can be toggled without affecting file logging', () => {
+    settings.updateSettings({ consoleLogging: false });
+    assert.strictEqual(settings.isConsoleLoggingEnabled(), false);
+    assert.strictEqual(settings.isLoggingEnabled(), true);
+
+    settings.updateSettings({ consoleLogging: true });
+    assert.strictEqual(settings.isConsoleLoggingEnabled(), true);
+});
+
+test('a rotation hook takes an absolute http(s) URL and clamps the cooldown', () => {
+    const saved = settings.updateSettings({
+        rotationHook: { url: 'http://127.0.0.1:8080/rotate', cooldownSeconds: 30 }
+    });
+    assert.strictEqual(saved.rotationHook.url, 'http://127.0.0.1:8080/rotate');
+    assert.strictEqual(saved.rotationHook.cooldownSeconds, 30);
+
+    const clamped = settings.updateSettings({ rotationHook: { url: '', cooldownSeconds: 0 } });
+    assert.strictEqual(clamped.rotationHook.cooldownSeconds, 5);
+});
+
+test('an invalid rotation hook is rejected and does not replace the stored one', () => {
+    const rejected = settings.updateSettings({ rotationHook: { url: '127.0.0.1:8080/rotate' } });
+    assert.strictEqual(rejected.ok, false);
+    assert.match(rejected.error, /URL/);
+
+    const still = settings.updateSettings({ rotationHook: { url: 'http://127.0.0.1:8080/rotate' } });
+    assert.strictEqual(still.rotationHook.url, 'http://127.0.0.1:8080/rotate');
 });
 
 test('settings survive a reload from disk', () => {
