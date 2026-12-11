@@ -49,8 +49,11 @@ const {
     addModelMapping,
     removeModelMapping,
     isLoggingEnabled,
-    shouldCaptureBodies
+    shouldCaptureBodies,
+    isConsoleLoggingEnabled,
+    getRotationHook
 } = require('./lib/settings');
+const rotation = require('./lib/rotation');
 const trace = require('./lib/trace');
 const { DASHBOARD_HTML } = require('./lib/ui');
 
@@ -95,11 +98,51 @@ function logEvent(level, event, details = {}) {
     try {
         ensureLogDir();
         const line = JSON.stringify({ timestamp: new Date().toISOString(), level, event, ...details });
-        if (process.env.QUIET !== '1') console.log(line);
+        // QUIET silences this process entirely; the dashboard switch only
+        // controls terminal echo, the file keeps every line.
+        if (process.env.QUIET !== '1' && isConsoleLoggingEnabled()) console.log(line);
         fs.appendFile(LOG_FILE, `${line}\n`, () => {});
     } catch {
         // Never throw from logging.
     }
+}
+
+/**
+ * Upstream answered 429: ask the operator's rotation endpoint to swap the
+ * egress. Fire-and-forget, and the module enforces the cooldown so a burst of
+ * throttled requests triggers at most one GET per window.
+ */
+/** Hook state for the dashboard: configured URL, cooldown left, last call. */
+function rotationStatus() {
+    const hook = getRotationHook();
+    const status = rotation.getStatus(hook.url);
+    return {
+        url: hook.url,
+        cooldownSeconds: hook.cooldownSeconds,
+        lastAt: status.lastAt ? new Date(status.lastAt).toISOString() : null,
+        lastStatus: status.lastStatus,
+        lastError: status.lastError,
+        failures: status.failures,
+        cooldownRemainingMs: hook.url ? rotation.cooldownRemaining(hook.url, hook.cooldownSeconds) : 0
+    };
+}
+
+function notifyUpstream429({ statusCode, overloaded, attempt } = {}) {
+    const hook = getRotationHook();
+    if (!hook.url) return;
+    rotation.trigger(hook.url, hook.cooldownSeconds).then((result) => {
+        // A skipped call is the normal, quiet case (cooldown held); only log
+        // the attempts so the retry loop cannot flood the log.
+        if (!result.called) return;
+        logEvent(result.ok ? 'info' : 'warn', 'rotation_hook_called', {
+            url: hook.url,
+            statusCode: statusCode ?? null,
+            overloaded: Boolean(overloaded),
+            attempt: attempt ?? null,
+            hookStatus: result.statusCode ?? null,
+            error: result.error || null
+        });
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +417,7 @@ async function handleAnthropic(req, res, requestId) {
     res.on('close', () => controller.abort());
 
     const started = Date.now();
-    const result = await callUpstream({ body: serialized, signal: controller.signal });
+    const result = await callUpstream({ body: serialized, signal: controller.signal, on429: notifyUpstream429 });
 
     logEvent('info', 'upstream_response', {
         requestId,
@@ -663,7 +706,7 @@ async function handleOpenAI(req, res, requestId) {
     res.on('close', () => controller.abort());
 
     const started = Date.now();
-    const result = await callUpstream({ body: serialized, signal: controller.signal });
+    const result = await callUpstream({ body: serialized, signal: controller.signal, on429: notifyUpstream429 });
     logEvent('info', 'upstream_response', {
         requestId,
         statusCode: result.statusCode,
@@ -905,7 +948,7 @@ async function handleApiModelCheck(req, res, requestId = null) {
     const started = Date.now();
     const serialized = JSON.stringify(body);
     traceChatMeta(traceId, body, serialized);
-    const result = await callUpstream({ body: serialized });
+    const result = await callUpstream({ body: serialized, on429: notifyUpstream429 });
     const latencyMs = Date.now() - started;
 
     if (traceId) {
@@ -1148,12 +1191,43 @@ function createServer() {
                 return handleApiKeysDelete(res, decodeURIComponent(pathname.split('/').pop()));
             }
             if (pathname === '/api/settings' && req.method === 'GET') {
-                return sendJson(res, 200, { ok: true, authRequired: isAuthRequired(), settings: getSettings() });
+                return sendJson(res, 200, {
+                    ok: true,
+                    authRequired: isAuthRequired(),
+                    consoleLogging: isConsoleLoggingEnabled(),
+                    rotation: rotationStatus(),
+                    settings: getSettings()
+                });
             }
             if (pathname === '/api/settings' && req.method === 'POST') {
                 let patch = {};
                 try { patch = readJson(await collectBody(req, 64 * 1024)); } catch { patch = {}; }
-                return sendJson(res, 200, { ok: true, settings: updateSettings(patch) });
+                const updated = updateSettings(patch);
+                if (updated.ok === false) return sendJson(res, 400, { ok: false, error: updated.error });
+                return sendJson(res, 200, {
+                    ok: true,
+                    consoleLogging: isConsoleLoggingEnabled(),
+                    rotation: rotationStatus(),
+                    settings: updated
+                });
+            }
+            // Manual trigger for the rotation endpoint, so the operator can
+            // verify it without waiting for a 429. It bypasses the cooldown on
+            // purpose; the automatic path still respects it.
+            if (pathname === '/api/rotation/trigger' && req.method === 'POST') {
+                const hook = getRotationHook();
+                if (!hook.url) {
+                    return sendJson(res, 400, { ok: false, error: 'هوک چرخش تنظیم نشده است' });
+                }
+                rotation.reset();
+                const result = await rotation.trigger(hook.url, 0);
+                return sendJson(res, 200, {
+                    ok: Boolean(result.ok),
+                    called: result.called,
+                    statusCode: result.statusCode ?? null,
+                    error: result.error || null,
+                    rotation: rotationStatus()
+                });
             }
             if (pathname === '/api/model-map' && req.method === 'POST') {
                 let payload = {};
@@ -1262,5 +1336,7 @@ module.exports = {
     startServer,
     collectBody,
     extractErrorMessage,
-    anthropicErrorType
+    anthropicErrorType,
+    notifyUpstream429,
+    rotationStatus
 };

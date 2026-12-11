@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Added a **console logging** switch. The terminal echo can be turned off from
+  the dashboard while `logs/proxy.log` keeps every line; `QUIET=1` still
+  silences the process entirely.
+- Added a **429 rotation hook**: when the upstream answers `429`, the proxy
+  sends a plain `GET` to an operator-supplied URL so an external egress proxy
+  can swap its exit node. The URL and a cooldown (default 5 s) are set in the
+  dashboard, at most one call is made per cooldown window, and the panel has a
+  manual test button. The cooldown gates only the hook: normal proxying and
+  retries are never delayed while it is active.
 - Fixed the dashboard "test model" button killing the whole server: the handler
   referenced an undefined `requestId`, and the router never awaited async
   handlers, so a failing upstream surfaced as an unhandled rejection and Node
