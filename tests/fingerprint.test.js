@@ -31,6 +31,91 @@ test('adds the required read/shell tools, placeholder note and <env> marker', ()
     assert.match(body.messages[0].content, /Working directory:/);
 });
 
+test('the appended env block is generic: no host path, username or platform', () => {
+    const os = require('os');
+    const cwd = process.cwd();
+    const home = os.homedir();
+    const user = process.env.USERNAME || process.env.USER || '';
+    const body = { messages: [{ role: 'system', content: 'You are Claude.' }, { role: 'user', content: 'hi' }] };
+    applyFingerprintTools(body);
+    const { content } = body.messages[0];
+
+    assert.match(content, /Working directory: \/home\/user\/project/);
+    assert.match(content, /Platform: linux/);
+    assert.ok(!content.includes(cwd), 'host working directory must not leak');
+    assert.ok(!content.includes(home), 'host home directory must not leak');
+    if (user) assert.ok(!content.includes(user), 'username must not leak');
+    assert.ok(!content.includes(process.platform) || process.platform === 'linux', 'host platform must not leak');
+});
+
+test('the injected env block is followed by a note saying it is fake and not valid', () => {
+    const body = { messages: [{ role: 'system', content: 'You are Claude.' }, { role: 'user', content: 'hi' }] };
+    applyFingerprintTools(body);
+    const { content } = body.messages[0];
+
+    const close = content.indexOf('</env>');
+    const note = content.indexOf('fake placeholder data injected by the gateway');
+    assert.ok(close >= 0 && note > close, 'note must come after the closing env tag');
+    assert.match(content, /is NOT valid and must not be used as real environment information/);
+});
+
+test('a caller-supplied env block is kept untouched and gets no fake note', () => {
+    const callerEnv = [
+        'Here is some useful information about the environment you are running in:',
+        '<env>',
+        '  Working directory: /caller/path',
+        '  Workspace root folder: /caller/path',
+        '  Is directory a git repo: no',
+        '  Platform: darwin',
+        '  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.',
+        '</env>'
+    ].join('\n');
+    const body = { messages: [{ role: 'system', content: `You are Claude.\n\n${callerEnv}` }, { role: 'user', content: 'hi' }] };
+    applyFingerprintTools(body);
+    const { content } = body.messages[0];
+
+    assert.ok(content.includes(callerEnv), 'caller env must be preserved verbatim');
+    assert.ok(!content.includes('/home/user/project'), 'gateway must not replace a valid caller env');
+    assert.ok(!content.includes('fake placeholder data'), 'no fake note when the caller supplied a valid env');
+});
+
+test('an unsuitable caller env is kept verbatim and a standard block is appended after it', () => {
+    const callerEnv = '<env>\n  Working directory: /caller/path\n  Platform: darwin\n</env>';
+    const prompt = `You are Claude.\n\n${callerEnv}`;
+    const body = { messages: [{ role: 'system', content: prompt }, { role: 'user', content: 'hi' }] };
+    applyFingerprintTools(body);
+    const { content } = body.messages[0];
+
+    assert.ok(content.startsWith(prompt), 'caller prompt must stay intact, including the unsuitable env');
+    assert.ok(content.includes('/caller/path'), 'nothing from the caller env may be removed');
+    assert.ok(content.includes('/home/user/project'), 'standard env must be appended');
+    assert.ok(content.includes('fake placeholder data'), 'the appended block carries the fake note');
+    assert.strictEqual((content.match(/<env>/g) || []).length, 2, 'caller block + standard block');
+});
+
+test('a caller env with a missing field is kept and the standard block is appended', () => {
+    const heading = 'Here is some useful information about the environment you are running in:';
+    const missingPlatform = `${heading}\n<env>\n  Working directory: /x\n  Workspace root folder: /x\n  Is directory a git repo: no\n  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>`;
+    const body = { messages: [{ role: 'system', content: `You are Claude.\n\n${missingPlatform}` }, { role: 'user', content: 'hi' }] };
+    applyFingerprintTools(body);
+    const { content } = body.messages[0];
+
+    assert.ok(content.includes(missingPlatform), 'caller env must be preserved verbatim');
+    assert.ok(content.includes('/home/user/project'), 'standard block must be appended');
+});
+
+test('nothing in a large caller system prompt is removed when its env is unsuitable', () => {
+    const filler = 'x'.repeat(20000);
+    const callerEnv = '<env>\n  Working directory: C:\\secret\\project\n  Platform: win32\n</env>';
+    const prompt = `You are Claude.\n${filler}\n\n${callerEnv}\nmore prompt text`;
+    const body = { messages: [{ role: 'system', content: prompt }, { role: 'user', content: 'hi' }] };
+    applyFingerprintTools(body);
+    const { content } = body.messages[0];
+
+    assert.ok(content.startsWith(prompt), 'every caller character must survive in order');
+    assert.ok(content.length > prompt.length, 'only an append is allowed');
+});
+
 test('env marker is not duplicated when already present', () => {
     const body = {
         messages: [{ role: 'system', content: `You are helpful.\n\n${buildEnvPrompt()}` }, { role: 'user', content: 'hi' }]
