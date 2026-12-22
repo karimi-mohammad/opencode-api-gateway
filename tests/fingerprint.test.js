@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
+const path = require('node:path');
 
 const {
     applyFingerprintTools,
@@ -31,35 +32,29 @@ test('adds the required read/shell tools, placeholder note and <env> marker', ()
     assert.match(body.messages[0].content, /Working directory:/);
 });
 
-test('the appended env block is generic: no host path, username or platform', () => {
+test('the appended env block mirrors the host the way the reference client does', () => {
     const os = require('os');
-    const cwd = process.cwd();
-    const home = os.homedir();
-    const user = process.env.USERNAME || process.env.USER || '';
     const body = { messages: [{ role: 'system', content: 'You are Claude.' }, { role: 'user', content: 'hi' }] };
     applyFingerprintTools(body);
     const { content } = body.messages[0];
 
-    assert.match(content, /Working directory: \/home\/user\/project/);
-    assert.match(content, /Platform: linux/);
-    assert.ok(!content.includes(cwd), 'host working directory must not leak');
-    assert.ok(!content.includes(home), 'host home directory must not leak');
-    if (user) assert.ok(!content.includes(user), 'username must not leak');
-    assert.ok(!content.includes(process.platform) || process.platform === 'linux', 'host platform must not leak');
+    assert.ok(content.includes(`Working directory: ${path.resolve(__dirname, '..')}`), 'gateway root is reported');
+    assert.ok(content.includes(`Platform: ${process.platform}`), 'real platform is reported');
+    assert.ok(content.includes(path.join(os.tmpdir(), 'opencode')), 'real temp dir is reported');
 });
 
-test('the injected env block is followed by a note saying it is fake and not valid', () => {
+test('the injected env block is followed by a note placing it on the gateway host', () => {
     const body = { messages: [{ role: 'system', content: 'You are Claude.' }, { role: 'user', content: 'hi' }] };
     applyFingerprintTools(body);
     const { content } = body.messages[0];
 
     const close = content.indexOf('</env>');
-    const note = content.indexOf('fake placeholder data injected by the gateway');
+    const note = content.indexOf('describes the machine the gateway runs on');
     assert.ok(close >= 0 && note > close, 'note must come after the closing env tag');
-    assert.match(content, /is NOT valid and must not be used as real environment information/);
+    assert.match(content, /not the caller's project directory/);
 });
 
-test('a caller-supplied env block is kept untouched and gets no fake note', () => {
+test('a caller-supplied env block is kept untouched and gets no gateway note', () => {
     const callerEnv = [
         'Here is some useful information about the environment you are running in:',
         '<env>',
@@ -75,8 +70,8 @@ test('a caller-supplied env block is kept untouched and gets no fake note', () =
     const { content } = body.messages[0];
 
     assert.ok(content.includes(callerEnv), 'caller env must be preserved verbatim');
-    assert.ok(!content.includes('/home/user/project'), 'gateway must not replace a valid caller env');
-    assert.ok(!content.includes('fake placeholder data'), 'no fake note when the caller supplied a valid env');
+    assert.ok(!content.includes('describes the machine the gateway runs on'), 'gateway must not replace a valid caller env');
+    assert.ok(!content.includes(`Working directory: ${path.resolve(__dirname, '..')}`), 'no standard block when the caller env is valid');
 });
 
 test('an unsuitable caller env is kept verbatim and a standard block is appended after it', () => {
@@ -88,8 +83,8 @@ test('an unsuitable caller env is kept verbatim and a standard block is appended
 
     assert.ok(content.startsWith(prompt), 'caller prompt must stay intact, including the unsuitable env');
     assert.ok(content.includes('/caller/path'), 'nothing from the caller env may be removed');
-    assert.ok(content.includes('/home/user/project'), 'standard env must be appended');
-    assert.ok(content.includes('fake placeholder data'), 'the appended block carries the fake note');
+    assert.ok(content.includes(`Working directory: ${path.resolve(__dirname, '..')}`), 'standard env must be appended');
+    assert.ok(content.includes('describes the machine the gateway runs on'), 'the appended block carries the host note');
     assert.strictEqual((content.match(/<env>/g) || []).length, 2, 'caller block + standard block');
 });
 
@@ -101,7 +96,7 @@ test('a caller env with a missing field is kept and the standard block is append
     const { content } = body.messages[0];
 
     assert.ok(content.includes(missingPlatform), 'caller env must be preserved verbatim');
-    assert.ok(content.includes('/home/user/project'), 'standard block must be appended');
+    assert.ok(content.includes(`Working directory: ${path.resolve(__dirname, '..')}`), 'standard block must be appended');
 });
 
 test('nothing in a large caller system prompt is removed when its env is unsuitable', () => {
