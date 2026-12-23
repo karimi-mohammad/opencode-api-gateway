@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Range and chart timeframe are now **independent**: every preset (including
+  **امروز** / **دیروز**) or custom range can be paired with 1-minute, 5-minute,
+  15-minute, 30-minute, hourly, 6-hour, 12-hour, daily, weekly or monthly
+  buckets (or auto). Recent requests are kept as timestamped events for 7 days
+  and older ones roll up into hourly buckets, so for example «امروز» at
+  «۱۵ دقیقه‌ای» shows one bar per 15-minute slot. Buckets align to local time,
+  the main series is zero-filled across the selected range, and per-key /
+  per-model charts share the same slots. View the end-of-range slots even when
+  idle.
+- Expanded the dashboard **token usage panel** into a full analytics view:
+  tabs for the overview chart (stacked area by token type over time), a per-key
+  timeline with per-key charts and model chips, a key × model breakdown with
+  per-key model timelines, and a model comparison view (stacked bars or
+  multi-series line). Preset range chips (۱ ساعت through همه/دستی), a timeframe
+  selector (auto/hourly/daily/weekly/monthly), key and model filters, a
+  tokens vs cache metric toggle, share bars in the summary tables, keyboard
+  navigation for tabs/charts, and tooltips with per-point breakdowns. The usage
+  API now also returns `seriesByKey`, `seriesByModel`, `byKeyModel` and
+  `seriesByKeyModel`, and supports weekly grouping.
+- Added the **Vazirmatn** Persian webfont to the dashboard: the Regular, Medium
+  and Bold `woff2` files are bundled under `assets/fonts/` (SIL OFL, license in
+  `assets/fonts/OFL.txt`) and served locally at `/fonts/Vazirmatn-*.woff2` with
+  immutable caching, so the panel keeps working offline and still sends no
+  external request. The dashboard body and chart canvas now use Vazirmatn with
+  the previous system fonts as fallback.
 - Added a **token usage ledger** (`lib/usage.js`, stored in `data/usage.json`)
   that records, per hour and per API key and resolved model, the fresh input
   tokens, output tokens, cache-hit input tokens (`prompt_tokens_details.cached_tokens`,

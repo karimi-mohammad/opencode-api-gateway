@@ -119,4 +119,13 @@ test('chat calls record cache-hit tokens per API key and the usage API reports t
     assert.strictEqual(byKey.cacheReadTokens, 1200);
     assert.ok(report.keys.some((entry) => entry.id === record.id && entry.name === 'usage-key'));
     assert.ok(Array.isArray(report.series) && report.series.length >= 1);
+
+    // Range and timeframe are independent: today at 15-minute slots.
+    const todayAt15 = JSON.parse((await post(server, 'GET', '/api/usage?range=today&granularity=15m')).body);
+    assert.strictEqual(todayAt15.ok, true);
+    assert.strictEqual(todayAt15.granularity, '15m');
+    assert.ok(todayAt15.series.length >= 1 && todayAt15.series.length <= 97);
+    assert.strictEqual(todayAt15.totals.requests, 2);
+    const todayAt15Sum = todayAt15.series.reduce((sum, p) => sum + p.cacheReadTokens, 0);
+    assert.strictEqual(todayAt15Sum, 1200);
 });

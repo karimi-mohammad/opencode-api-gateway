@@ -132,9 +132,17 @@ that manages the keys.
 - **Model test** — one tiny real completion, status/latency/text
 - **Endpoints and keys** — copyable URLs, key creation and revocation
 - **Request log** — every inbound request with full detail (see below)
-- **Token usage & cache** — per-key and per-model input/output/cache-hit
-  totals and a switchable-range chart (hour, 6h, 12h, day, 3d, week, 2w,
-  month, year, all, or a custom date range)
+- **Persian UI font** — the dashboard bundles Vazirmatn (Regular/Medium/Bold)
+  under `assets/fonts/` and serves it locally at `/fonts/Vazirmatn-*.woff2`
+  (immutable cache), so no external request is made
+- **Token usage & cache** — a full analytics panel with overview, per-key
+  timeline, key × model breakdown and model comparison views; range chips
+  (today, yesterday, hour, 6h, 12h, day, 3d, week, 2w, month, year, all or
+  custom) and a separate timeframe selector (auto, 1m/5m/15m/30m, hour, 6h,
+  12h, day, week, month) so a range can be inspected at any resolution (e.g.
+  today in 15-minute slots); recent events are kept for 7 days and older usage
+  rolls up hourly, bucketed by local time; key/model filters and token-type /
+  cache metrics
 - **Settings** — panel/console logging switches, model mapping with targets
   from the live list, and the 429 rotation hook
 
@@ -345,8 +353,9 @@ lib/keys.js           API keys (SHA-256 at rest)
 lib/settings.js       logging switches, model map, 429 rotation hook
 lib/rotation.js       rotation hook call + cooldown
 lib/trace.js          in-memory request log ring buffer
-lib/usage.js          persisted hourly per-key/model token & cache ledger
+lib/usage.js          persisted per-key/model token & cache ledger (events + hourly roll-up)
 lib/ui.js             dashboard HTML/JS (generated template — see docs)
+assets/fonts/         bundled Vazirmatn woff2 files + OFL license
 tests/                node:test suites
 docs/                 adding a client, publishing
 ```

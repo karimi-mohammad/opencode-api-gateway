@@ -58,6 +58,13 @@ const rotation = require('./lib/rotation');
 const trace = require('./lib/trace');
 const { DASHBOARD_HTML } = require('./lib/ui');
 
+const FONT_DIR = path.join(__dirname, 'assets', 'fonts');
+const FONT_FILES = {
+    '/fonts/Vazirmatn-Regular.woff2': 'Vazirmatn-Regular.woff2',
+    '/fonts/Vazirmatn-Medium.woff2': 'Vazirmatn-Medium.woff2',
+    '/fonts/Vazirmatn-Bold.woff2': 'Vazirmatn-Bold.woff2'
+};
+
 const SERVICE = 'opencode-proxy';
 const VERSION = require('./package.json').version;
 const LOCAL_MODELS_PATH = '/v1/models';
@@ -1271,6 +1278,20 @@ function createServer() {
                 res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
                 return res.end(DASHBOARD_HTML);
             }
+            if (req.method === 'GET' && FONT_FILES[pathname]) {
+                const fontPath = path.join(FONT_DIR, FONT_FILES[pathname]);
+                try {
+                    const data = fs.readFileSync(fontPath);
+                    res.writeHead(200, {
+                        'Content-Type': 'font/woff2',
+                        'Content-Length': data.length,
+                        'Cache-Control': 'public, max-age=31536000, immutable'
+                    });
+                    return res.end(data);
+                } catch {
+                    return sendJson(res, 404, { error: 'Font not found' });
+                }
+            }
             if (req.method === 'GET' && pathname === '/health') {
                 return sendJson(res, 200, { status: 'ok', service: SERVICE, version: VERSION, model: DEFAULT_MODEL });
             }
@@ -1357,14 +1378,20 @@ function createServer() {
             }
             if (pathname === '/api/usage' && req.method === 'GET') {
                 const now = Date.now();
-                const range = String(url.searchParams.get('range') || 'day').toLowerCase();
+                const range = String(url.searchParams.get('range') || 'day').trim().toLowerCase();
                 const fromParam = url.searchParams.get('from');
                 const toParam = url.searchParams.get('to');
                 const parsedFrom = fromParam !== null ? Number(fromParam) : null;
                 const parsedTo = toParam !== null ? Number(toParam) : null;
-                const from = Number.isFinite(parsedFrom) ? parsedFrom : usageLedger.parseRange(range, now);
-                const to = Number.isFinite(parsedTo) ? parsedTo : now;
-                const granularity = url.searchParams.get('granularity') || usageLedger.defaultGranularity(range);
+                // Named ranges ('today', 'yesterday', 'day', ...) resolve to an
+                // explicit window; custom from/to override either side.
+                const resolved = usageLedger.resolveRange(range, now);
+                const from = Number.isFinite(parsedFrom) ? parsedFrom : resolved.from;
+                const to = Number.isFinite(parsedTo) ? parsedTo : resolved.to;
+                const granularityParam = String(url.searchParams.get('granularity') || 'auto').trim().toLowerCase();
+                const granularity = granularityParam === 'auto' || granularityParam === ''
+                    ? 'auto'
+                    : (usageLedger.GRANULARITIES.includes(granularityParam) ? granularityParam : 'auto');
                 const keyId = url.searchParams.get('key') || undefined;
                 const model = url.searchParams.get('model') || undefined;
                 const report = usageLedger.summary({
@@ -1372,14 +1399,19 @@ function createServer() {
                     to,
                     keyId: keyId || undefined,
                     model: model || undefined,
-                    granularity: ['hour', 'day', 'month'].includes(granularity) ? granularity : 'hour'
+                    granularity
                 });
-                const allModels = [...new Set(usageLedger.summary({ from: 0, to: now }).byModel.map((row) => row.model))];
+                const allTime = usageLedger.summary({ from: 0, to: now, granularity: 'month' });
+                const allModels = [...new Set([
+                    ...allTime.byModel.map((row) => row.model),
+                    ...report.byModel.map((row) => row.model)
+                ])];
                 return sendJson(res, 200, {
                     ok: true,
                     ...report,
                     keys: listKeys().map((entry) => ({ id: entry.id, name: entry.name })),
-                    allModels
+                    allModels,
+                    granularities: usageLedger.GRANULARITIES
                 });
             }
             if (pathname === '/api/usage' && req.method === 'DELETE') {
