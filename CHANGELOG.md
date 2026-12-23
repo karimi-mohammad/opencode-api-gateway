@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Added a **token usage ledger** (`lib/usage.js`, stored in `data/usage.json`)
+  that records, per hour and per API key and resolved model, the fresh input
+  tokens, output tokens, cache-hit input tokens (`prompt_tokens_details.cached_tokens`,
+  `cache_read_input_tokens`, `prompt_cache_hit_tokens`) and cache-write tokens
+  reported by the upstream. The dashboard has a new **مصرف توکن‌ها و کش** section
+  with totals, cache-hit rate, a stacked bar chart and per-key / per-model
+  tables, filterable by preset range (۱ ساعت اخیر up to همهٔ زمان‌ها) or a custom
+  date range, served by `GET /api/usage` (and `DELETE /api/usage` to reset).
+  Anthropic and OpenAI responses now also pass through `cache_read_input_tokens` /
+  `prompt_tokens_details.cached_tokens` when the upstream reports them. Persistence
+  is coalesced and flushed on exit, and buckets older than ~6 months are pruned.
 - Added a **console logging** switch. The terminal echo can be turned off from
   the dashboard while `logs/proxy.log` keeps every line; `QUIET=1` still
   silences the process entirely.

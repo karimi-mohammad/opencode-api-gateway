@@ -116,6 +116,8 @@ print(client.chat.completions.create(model="anything", messages=[{"role": "user"
 | GET/POST | `/api/settings` | Logging and model map | public (loopback) |
 | POST/DELETE | `/api/model-map` | Add / remove a mapping | public (loopback) |
 | GET/DELETE | `/api/logs` | Request log / clear | public (loopback) |
+| GET | `/api/usage` | Token/cache usage by range, key or model | public (loopback) |
+| DELETE | `/api/usage` | Reset the usage ledger | public (loopback) |
 
 “key” means a key is required **once at least one key exists**. `/api/*` is
 loopback-only by default and intentionally not keyed, because it is the panel
@@ -130,6 +132,9 @@ that manages the keys.
 - **Model test** — one tiny real completion, status/latency/text
 - **Endpoints and keys** — copyable URLs, key creation and revocation
 - **Request log** — every inbound request with full detail (see below)
+- **Token usage & cache** — per-key and per-model input/output/cache-hit
+  totals and a switchable-range chart (hour, 6h, 12h, day, 3d, week, 2w,
+  month, year, all, or a custom date range)
 - **Settings** — panel/console logging switches, model mapping with targets
   from the live list, and the 429 rotation hook
 
@@ -323,7 +328,7 @@ file to change, how to find the offending tool, and how to verify the fix.
 npm test
 ```
 
-61 tests cover transform, fingerprint/aliasing, streaming (parallel tool calls,
+76 tests cover transform, fingerprint/aliasing, streaming (parallel tool calls,
 UTF-8 splits, usage), session encoding, keys, settings, the HTTP server, and the
 429 rotation hook (cooldown, failures, dashboard API).
 
@@ -340,6 +345,7 @@ lib/keys.js           API keys (SHA-256 at rest)
 lib/settings.js       logging switches, model map, 429 rotation hook
 lib/rotation.js       rotation hook call + cooldown
 lib/trace.js          in-memory request log ring buffer
+lib/usage.js          persisted hourly per-key/model token & cache ledger
 lib/ui.js             dashboard HTML/JS (generated template — see docs)
 tests/                node:test suites
 docs/                 adding a client, publishing

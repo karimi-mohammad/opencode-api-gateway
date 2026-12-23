@@ -43,6 +43,7 @@ const {
     keyCount,
     extractPresentedKey
 } = require('./lib/keys');
+const usageLedger = require('./lib/usage');
 const {
     getSettings,
     updateSettings,
@@ -272,6 +273,58 @@ function readJson(buffer) {
     return JSON.parse(buffer.toString('utf8') || '{}');
 }
 
+function keyIdOf(req) {
+    return req.__keyId || null;
+}
+
+function recordUsage(req, model, usage, at) {
+    try {
+        usageLedger.record({ keyId: keyIdOf(req), model: model || null, usage, at });
+    } catch (error) {
+        logEvent('warn', 'usage_record_error', { message: error.message });
+    }
+}
+
+function usageFromAnthropic(messageUsage) {
+    if (!messageUsage) return null;
+    const fresh = Number.isFinite(messageUsage.input_tokens) ? messageUsage.input_tokens : 0;
+    const cached = Number.isFinite(messageUsage.cache_read_input_tokens) ? messageUsage.cache_read_input_tokens : 0;
+    const created = Number.isFinite(messageUsage.cache_creation_input_tokens) ? messageUsage.cache_creation_input_tokens : 0;
+    const cachedOutput = Number.isFinite(messageUsage.cache_read_output_tokens) ? messageUsage.cache_read_output_tokens : 0;
+    return {
+        inputTokens: fresh,
+        outputTokens: messageUsage.output_tokens || 0,
+        cacheReadTokens: cached,
+        cacheWriteTokens: created,
+        cacheReadOutputTokens: cachedOutput
+    };
+}
+
+// ledger shape from a raw upstream usage object (OpenAI-style OR Anthropic-style)
+function ledgerFromRawUsage(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    // parseUsage() output and raw OpenAI usage carry prompt/completion or the
+    // cached_* accumulator keys; an Anthropic message.usage carries fresh
+    // input_tokens plus cache_read_input_tokens instead.
+    if ('prompt_tokens' in raw || 'completion_tokens' in raw
+        || 'cached_tokens' in raw || 'cached_output_tokens' in raw) {
+        return usageLedger.normalizeUsage(raw);
+    }
+    return usageFromAnthropic(raw);
+}
+
+function usageFromAggregate(aggregated) {
+    return ledgerFromRawUsage(aggregated?.usage);
+}
+
+function usageFromWriter(writer) {
+    return ledgerFromRawUsage(writer.usage);
+}
+
+function usageFromMessage(message) {
+    return ledgerFromRawUsage(message?.usage);
+}
+
 // ---------------------------------------------------------------------------
 // Safety classifier short-circuit
 // ---------------------------------------------------------------------------
@@ -481,6 +534,7 @@ async function handleAnthropic(req, res, requestId) {
             usage: aggregated.usage,
             inputTokens
         });
+        recordUsage(req, model, usageFromAggregate(aggregated));
         logEvent('info', 'response_complete', {
             requestId,
             mode: 'non-stream',
@@ -530,6 +584,7 @@ async function handleAnthropic(req, res, requestId) {
         writer.usage = message.usage;
         writer.finishReason = message.stop_reason === 'tool_use' ? 'tool_calls' : null;
         writer.finish();
+        recordUsage(req, model, usageFromMessage(message));
         if (traceId) {
             trace.finish(traceId, {
                 status: 200,
@@ -567,10 +622,15 @@ async function handleAnthropic(req, res, requestId) {
     };
 
     upstream.on('data', (chunk) => writer.handleChunk(chunk));
-    upstream.on('end', () => { writer.finish(); finishTrace(); });
+    upstream.on('end', () => {
+        writer.finish();
+        recordUsage(req, model, usageFromWriter(writer));
+        finishTrace();
+    });
     upstream.on('error', (error) => {
         logEvent('error', 'upstream_stream_error', { requestId, message: error.message });
         writer.finish();
+        recordUsage(req, model, usageFromWriter(writer));
         finishTrace();
     });
     res.on('close', () => {
@@ -596,14 +656,22 @@ function aggregateJsonChoice(payload, toolNameMap = null) {
         text: typeof message.content === 'string' ? message.content : '',
         tools,
         finishReason: choice.finish_reason,
-        usage: {
-            input_tokens: payload?.usage?.prompt_tokens || 0,
-            output_tokens: payload?.usage?.completion_tokens || 0
-        }
+        usage: (() => {
+            const details = payload?.usage?.prompt_tokens_details || payload?.usage?.input_tokens_details || {};
+            const cached = details.cached_tokens ?? payload?.usage?.cache_read_input_tokens ?? payload?.usage?.cache_read_tokens;
+            const created = payload?.usage?.cache_creation_input_tokens ?? payload?.usage?.cache_write_tokens;
+            const usage = {
+                input_tokens: payload?.usage?.prompt_tokens || 0,
+                output_tokens: payload?.usage?.completion_tokens || 0
+            };
+            if (Number.isFinite(cached)) usage.cached_tokens = cached;
+            if (Number.isFinite(created)) usage.cache_creation_input_tokens = created;
+            return usage;
+        })()
     };
 }
 
-function pipeOpenAISse(res, upstream, toolNameMap, { capture = null, onEnd = null } = {}) {
+function pipeOpenAISse(res, upstream, toolNameMap, { capture = null, onEnd = null, onUsage = null } = {}) {
     res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
@@ -611,10 +679,52 @@ function pipeOpenAISse(res, upstream, toolNameMap, { capture = null, onEnd = nul
         'X-Accel-Buffering': 'no'
     });
 
+    const usage = { input_tokens: 0, output_tokens: 0 };
+    let usageReported = false;
+    const takeUsage = (payload) => {
+        if (!payload?.usage) return;
+        usageReported = true;
+        const details = payload.usage.prompt_tokens_details || payload.usage.input_tokens_details || {};
+        const cached = details.cached_tokens ?? payload.usage.prompt_cache_hit_tokens ?? payload.usage.cache_read_input_tokens ?? payload.usage.cache_read_tokens;
+        const created = payload.usage.cache_creation_input_tokens ?? payload.usage.cache_write_tokens;
+        const outputDetails = payload.usage.completion_tokens_details || payload.usage.output_tokens_details || {};
+        const cachedOutput = outputDetails.cached_tokens ?? payload.usage.cached_output_tokens ?? payload.usage.cache_read_output_tokens;
+        if (Number.isFinite(payload.usage.prompt_tokens)) usage.input_tokens = payload.usage.prompt_tokens;
+        if (Number.isFinite(payload.usage.completion_tokens)) usage.output_tokens = payload.usage.completion_tokens;
+        if (Number.isFinite(cached)) usage.cached_tokens = cached;
+        if (Number.isFinite(created)) usage.cache_creation_input_tokens = created;
+        if (Number.isFinite(cachedOutput)) usage.cached_output_tokens = cachedOutput;
+    };
+
     const hasRename = Boolean(toolNameMap && toolNameMap.size);
-    if (!hasRename && !capture) {
+    if (!hasRename && !capture && !onUsage) {
         upstream.pipe(res);
         if (onEnd) upstream.on('end', () => onEnd({ text: '', tools: [] }));
+        return;
+    }
+    if (!hasRename && !capture) {
+        // Still need usage: tee the stream through a parser but write raw bytes.
+        const decoder = new StringDecoder('utf8');
+        let buffer = '';
+        upstream.on('data', (chunk) => {
+            buffer += decoder.write(chunk);
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+            for (const line of lines) {
+                if (!line.startsWith('data:')) continue;
+                const data = line.slice(5).trim();
+                if (!data || data === '[DONE]') continue;
+                try { takeUsage(JSON.parse(data)); } catch { /* ignore */ }
+            }
+            res.write(chunk);
+        });
+        upstream.on('end', () => {
+            buffer += decoder.end();
+            if (buffer) res.write(buffer);
+            res.end();
+            if (onUsage) onUsage(usage);
+            if (onEnd) onEnd({ text: '', tools: [] });
+        });
         return;
     }
 
@@ -637,6 +747,7 @@ function pipeOpenAISse(res, upstream, toolNameMap, { capture = null, onEnd = nul
             }
             try {
                 const parsed = restoreToolNames(JSON.parse(data), toolNameMap);
+                takeUsage(parsed);
                 if (capture) {
                     const delta = parsed?.choices?.[0]?.delta || {};
                     if (typeof delta.content === 'string' && capture.text.length < 4000) {
@@ -657,6 +768,7 @@ function pipeOpenAISse(res, upstream, toolNameMap, { capture = null, onEnd = nul
         buffer += decoder.end();
         if (buffer) res.write(buffer);
         res.end();
+        if (onUsage) onUsage(usage);
         if (onEnd) onEnd(capture || { text: '', tools: [] });
     });
 }
@@ -752,6 +864,7 @@ async function handleOpenAI(req, res, requestId) {
         const capture = captureBodies ? { text: '', tools: [] } : null;
         return pipeOpenAISse(res, result.res, toolNameMap, {
             capture,
+            onUsage: (streamUsage) => recordUsage(req, model, streamUsage),
             onEnd: (summary) => {
                 if (!traceId) return;
                 const preview = [summary?.text || '', summary?.tools?.length ? `\n[tools: ${summary.tools.join(', ')}]` : '']
@@ -775,6 +888,7 @@ async function handleOpenAI(req, res, requestId) {
     const aggregated = String(result.res.headers['content-type'] || '').includes('application/json')
         ? aggregateJsonChoice(JSON.parse(text), toolNameMap)
         : aggregateStream(text, toolNameMap);
+    recordUsage(req, model, usageFromAggregate(aggregated));
     const completion = buildOpenAICompletion({
         requestId,
         model,
@@ -1241,6 +1355,37 @@ function createServer() {
                 const removed = removeModelMapping(from);
                 return sendJson(res, removed ? 200 : 404, { ok: removed, settings: getSettings() });
             }
+            if (pathname === '/api/usage' && req.method === 'GET') {
+                const now = Date.now();
+                const range = String(url.searchParams.get('range') || 'day').toLowerCase();
+                const fromParam = url.searchParams.get('from');
+                const toParam = url.searchParams.get('to');
+                const parsedFrom = fromParam !== null ? Number(fromParam) : null;
+                const parsedTo = toParam !== null ? Number(toParam) : null;
+                const from = Number.isFinite(parsedFrom) ? parsedFrom : usageLedger.parseRange(range, now);
+                const to = Number.isFinite(parsedTo) ? parsedTo : now;
+                const granularity = url.searchParams.get('granularity') || usageLedger.defaultGranularity(range);
+                const keyId = url.searchParams.get('key') || undefined;
+                const model = url.searchParams.get('model') || undefined;
+                const report = usageLedger.summary({
+                    from,
+                    to,
+                    keyId: keyId || undefined,
+                    model: model || undefined,
+                    granularity: ['hour', 'day', 'month'].includes(granularity) ? granularity : 'hour'
+                });
+                const allModels = [...new Set(usageLedger.summary({ from: 0, to: now }).byModel.map((row) => row.model))];
+                return sendJson(res, 200, {
+                    ok: true,
+                    ...report,
+                    keys: listKeys().map((entry) => ({ id: entry.id, name: entry.name })),
+                    allModels
+                });
+            }
+            if (pathname === '/api/usage' && req.method === 'DELETE') {
+                usageLedger.reset();
+                return sendJson(res, 200, { ok: true });
+            }
             if (pathname === '/api/logs' && req.method === 'GET') {
                 const after = Number(url.searchParams.get('after') || 0);
                 return sendJson(res, 200, {
@@ -1265,6 +1410,7 @@ function createServer() {
                     return sendAuthError(res, pathname);
                 }
                 touchKey(record);
+                req.__keyId = record.id;
             }
             if (req.method === 'GET' && pathname === LOCAL_MODELS_PATH) {
                 return await handleModelList(req, res);
