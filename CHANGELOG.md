@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 2.1.0 — 2026-12-27
+
+- Added a **Windows desktop app** (`desktop/`, `scripts/build-desktop.js`):
+  a single self-contained `OpenCodeGateway.exe` (WinForms + WebView2, ~85 MB)
+  with the Node.js runtime and gateway files embedded as a gzip payload. On
+  first launch it extracts to `%LOCALAPPDATA%\OpenCodeGateway\runtime`, picks
+  the first free loopback port from 3001, starts the bundled `node.exe
+  proxy.js` with `CCOP_DATA_DIR` under `%LOCALAPPDATA%\OpenCodeGateway\data`
+  and opens the dashboard in its own WebView2 window. Closing the window calls
+  `POST /api/shutdown` so the usage ledger flushes before the process exits.
+  No Node.js or npm install is required for end users; `npm start` for Node
+  users is unchanged. Build with `npm run desktop:build` (needs .NET SDK 10,
+  Windows); `npm run desktop:payload` only rebuilds the embedded payload.
+- New gateway hooks used by the desktop host: `CCOP_SHUTDOWN_TOKEN` enables a
+  token-protected `POST /api/shutdown` (404 when unset, 403 on a wrong token,
+  flushes usage then exits), `CCOP_LOG_DIR` moves the log file, and
+  `CCOP_CONSOLE_LOG=0` stops echoing log lines to stdout while the file still
+  receives them.
+- Added `.github/workflows/release.yml`: on a `v*` tag (or manual dispatch) it
+  builds the exe on `windows-latest` and attaches it to the GitHub release.
 - Range and chart timeframe are now **independent**: every preset (including
   **امروز** / **دیروز**) or custom range can be paired with 1-minute, 5-minute,
   15-minute, 30-minute, hourly, 6-hour, 12-hour, daily, weekly or monthly

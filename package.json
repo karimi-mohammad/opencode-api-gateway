@@ -1,11 +1,13 @@
 {
   "name": "opencode-api-gateway",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Local API gateway that adapts Claude Code and Qoder (Anthropic/OpenAI) to the OpenCode v2 free tier",
   "main": "proxy.js",
   "scripts": {
     "start": "node proxy.js",
-    "test": "node --test tests/fingerprint.test.js tests/keys.test.js tests/session.test.js tests/settings.test.js tests/stream.test.js tests/transform.test.js tests/server.test.js tests/rotation.test.js tests/rotation-integration.test.js tests/upstream-429.test.js tests/usage.test.js tests/usage-integration.test.js"
+    "test": "node --test tests/fingerprint.test.js tests/keys.test.js tests/session.test.js tests/settings.test.js tests/stream.test.js tests/transform.test.js tests/server.test.js tests/rotation.test.js tests/rotation-integration.test.js tests/upstream-429.test.js tests/usage.test.js tests/usage-integration.test.js tests/desktop.test.js",
+    "desktop:payload": "node scripts/build-desktop.js",
+    "desktop:build": "node scripts/build-desktop.js --publish"
   },
   "engines": {
     "node": ">=18.17"

@@ -48,12 +48,57 @@ OpenAI-shaped client should work, but is not covered by tests yet — see
 
 ## Requirements
 
-- Node.js **18.17+** (developed on Node 24)
+- Node.js **18.17+** (developed on Node 24) — only for `npm start`; the desktop
+  exe bundles its own Node runtime
 - Outbound access to `opencode.ai`
 - Optional: a local HTTP proxy (for machines that need one), e.g.
   `http://127.0.0.1:22211`
+- Windows desktop exe only: Windows 10/11 x64 and the Microsoft Edge WebView2
+  Runtime (preinstalled on Windows 10/11; the installer is available from
+  Microsoft if missing)
 
 ## Install and run
+
+### Windows desktop app (exe)
+
+Download `OpenCodeGateway.exe` from the
+[Releases](https://github.com/karimi-mohammad/opencode-api-gateway/releases)
+page and double-click it. No Node.js, npm or installer is needed:
+
+- The exe is self-contained (WinForms + WebView2) and embeds the gateway
+  files and a Node.js runtime. On first launch it extracts them to
+  `%LOCALAPPDATA%\OpenCodeGateway\runtime`; later launches reuse that copy.
+- It picks the first free loopback port from `3001` (so a second instance
+  lands on `3002`, etc.), starts the gateway on `127.0.0.1` only, and opens
+  the dashboard in its own window.
+- Data (keys, settings, usage ledger, logs) lives in
+  `%LOCALAPPDATA%\OpenCodeGateway\data` — not in the repo.
+- Closing the window asks the gateway to shut down cleanly (`POST
+  /api/shutdown` with a per-launch token) so the usage ledger is flushed.
+- Links that leave the dashboard open in the system browser. The status strip
+  has reload, copy URL and a toggleable log panel.
+- The WebView2 profile is stored in `%LOCALAPPDATA%\OpenCodeGateway\webview`.
+
+The desktop host sets `CCOP_DATA_DIR`, `CCOP_LOG_DIR`, `CCOP_SHUTDOWN_TOKEN`
+and `CCOP_CONSOLE_LOG=0` for the gateway process. Env vars you set yourself
+(e.g. `CCOP_PROXY_URL`, `CCOP_MODEL`, `PORT`) are passed through the normal
+`CCOP_*` mechanism. To use a local egress proxy with the exe, set
+`CCOP_PROXY_URL` before launching (or in `.env` next to the exe).
+
+Build the exe from source on Windows (needs .NET SDK 10 and Node.js; the build
+embeds whichever `node.exe` runs the script, or pass `--node`):
+
+```powershell
+npm run desktop:build     # node scripts/build-desktop.js --publish
+# -> dist/desktop/OpenCodeGateway.exe
+```
+
+`npm run desktop:payload` rebuilds only `build/desktop/payload.bin` (the
+embedded container) without running `dotnet publish`. The release workflow
+(`.github/workflows/release.yml`) runs the full build on a `v*` tag and
+attaches the exe to the GitHub release.
+
+### From source (Node.js)
 
 ```bash
 git clone https://github.com/karimi-mohammad/opencode-api-gateway.git
@@ -118,6 +163,7 @@ print(client.chat.completions.create(model="anything", messages=[{"role": "user"
 | GET/DELETE | `/api/logs` | Request log / clear | public (loopback) |
 | GET | `/api/usage` | Token/cache usage by range, key or model | public (loopback) |
 | DELETE | `/api/usage` | Reset the usage ledger | public (loopback) |
+| POST | `/api/shutdown` | Flush and exit (desktop host only) | `X-Shutdown-Token` |
 
 “key” means a key is required **once at least one key exists**. `/api/*` is
 loopback-only by default and intentionally not keyed, because it is the panel
@@ -207,6 +253,9 @@ setting it was meant to configure.
 | `CCOP_OVERLOAD_ATTEMPTS` | `8` | Retries for `429 … overloaded` |
 | `CCOP_SESSION_TTL_MS` | `1800000` | Stable session lifetime |
 | `CCOP_DATA_DIR` | `./data` | Keys and settings |
+| `CCOP_LOG_DIR` | `./logs` | Directory for `proxy.log` |
+| `CCOP_SHUTDOWN_TOKEN` | *(empty)* | Enables `POST /api/shutdown`; required `X-Shutdown-Token` value. Unset = endpoint is 404 |
+| `CCOP_CONSOLE_LOG` | *(unset)* | `0` stops echoing log lines to stdout (the log file still gets them) |
 | `CCOP_MAX_BODY_BYTES` | `33554432` | Largest accepted request body |
 | `CCOP_MAX_TRACE_BODY` | `524288` | Body bytes kept in the panel log |
 | `CCOP_LOG_MAX_BYTES` | `5242880` | Log rotation threshold |
@@ -336,9 +385,10 @@ file to change, how to find the offending tool, and how to verify the fix.
 npm test
 ```
 
-76 tests cover transform, fingerprint/aliasing, streaming (parallel tool calls,
-UTF-8 splits, usage), session encoding, keys, settings, the HTTP server, and the
-429 rotation hook (cooldown, failures, dashboard API).
+88 tests cover transform, fingerprint/aliasing, streaming (parallel tool calls,
+UTF-8 splits, usage), session encoding, keys, settings, the HTTP server, the
+429 rotation hook (cooldown, failures, dashboard API), the usage ledger, and
+the desktop payload container plus the `/api/shutdown` hook.
 
 ## Project layout
 
@@ -356,6 +406,8 @@ lib/trace.js          in-memory request log ring buffer
 lib/usage.js          persisted per-key/model token & cache ledger (events + hourly roll-up)
 lib/ui.js             dashboard HTML/JS (generated template — see docs)
 assets/fonts/         bundled Vazirmatn woff2 files + OFL license
+desktop/              WinForms + WebView2 host for the Windows exe (.NET 10)
+scripts/              desktop payload builder + `dotnet publish` wrapper
 tests/                node:test suites
 docs/                 adding a client, publishing
 ```

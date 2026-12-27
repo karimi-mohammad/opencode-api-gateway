@@ -1,0 +1,60 @@
+name: release-desktop
+
+# Builds dist/desktop/OpenCodeGateway.exe on Windows and attaches it to the
+# GitHub release. Runs on version tags (v*) or manually from the Actions tab.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The exe embeds the Node.js runtime; setup-node guarantees node.exe and
+      # puts it on PATH. The build script reads process.execPath by default.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      # desktop/OpenCodeGateway.csproj targets net10.0-windows.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # setup-node puts node.exe first on PATH, so process.execPath picks it up.
+      - name: Build payload and publish exe
+        run: node scripts/build-desktop.js --publish
+
+      - name: Smoke-check the exe
+        shell: pwsh
+        run: |
+          $exe = Get-Item dist/desktop/OpenCodeGateway.exe
+          if ($exe.Length -lt 40MB) { throw "OpenCodeGateway.exe is unexpectedly small: $($exe.Length) bytes" }
+          Write-Output "exe: $($exe.FullName) ($([math]::Round($exe.Length / 1MB, 1)) MB)"
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = "Windows desktop build (WebView2 window + embedded Node.js runtime). Standalone exe: no Node.js or npm install needed; Microsoft Edge WebView2 Runtime is required (preinstalled on Windows 10/11)."
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/desktop/OpenCodeGateway.exe --clobber
+          } else {
+            gh release create $tag dist/desktop/OpenCodeGateway.exe --title $tag --notes $notes
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenCodeGateway-win-x64
+          path: dist/desktop/OpenCodeGateway.exe
+          if-no-files-found: error

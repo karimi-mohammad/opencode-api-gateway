@@ -16,3 +16,10 @@ data/
 *.tgz
 coverage/
 !.env.example
+
+# Desktop exe build output and .NET intermediates
+build/
+dist/
+desktop/bin/
+desktop/obj/
+*.user

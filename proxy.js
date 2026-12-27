@@ -17,6 +17,8 @@ const {
     LOG_MAX_BYTES,
     MAX_BODY_BYTES,
     MAX_TRACE_BODY,
+    SHUTDOWN_TOKEN,
+    CONSOLE_LOG_OVERRIDE,
     PROXY_URL
 } = require('./lib/config');
 const {
@@ -102,14 +104,19 @@ function previewBody(buffer, maxLength = 2000) {
     return text.length > maxLength ? `${text.slice(0, maxLength)}...[truncated]` : text;
 }
 
-function logEvent(level, event, details = {}) {
+function logEvent(level, event, details = {}, sync = false) {
     try {
         ensureLogDir();
         const line = JSON.stringify({ timestamp: new Date().toISOString(), level, event, ...details });
         // QUIET silences this process entirely; the dashboard switch only
         // controls terminal echo, the file keeps every line.
-        if (process.env.QUIET !== '1' && isConsoleLoggingEnabled()) console.log(line);
-        fs.appendFile(LOG_FILE, `${line}\n`, () => {});
+        if (process.env.QUIET !== '1'
+            && CONSOLE_LOG_OVERRIDE !== '0'
+            && isConsoleLoggingEnabled()) console.log(line);
+        // sync writes are for lines emitted just before process.exit(0),
+        // where an async append would still be queued when the process dies.
+        if (sync) fs.appendFileSync(LOG_FILE, `${line}\n`);
+        else fs.appendFile(LOG_FILE, `${line}\n`, () => {});
     } catch {
         // Never throw from logging.
     }
@@ -942,6 +949,29 @@ function publicBaseUrl() {
     return `http://${host}:${PORT}`;
 }
 
+async function handleApiShutdown(req, res, requestId) {
+    if (!SHUTDOWN_TOKEN) return sendJson(res, 404, { error: 'Not Found' });
+    const crypto = require('crypto');
+    const presented = String(req.headers['x-shutdown-token'] || '');
+    const expected = SHUTDOWN_TOKEN;
+    const same = presented.length === expected.length
+        && crypto.timingSafeEqual(Buffer.from(presented), Buffer.from(expected));
+    if (!same) return sendJson(res, 403, { error: 'Forbidden' });
+
+    logEvent('info', 'shutdown_requested', { requestId }, true);
+    sendJson(res, 200, { ok: true, stopping: true });
+    // Answer first, then flush and stop: give the response a tick to leave.
+    setImmediate(() => {
+        try {
+            usageLedger.flush();
+        } catch {
+            // Never block shutdown on a persistence error.
+        }
+        process.exit(0);
+    });
+    return undefined;
+}
+
 async function handleApiHealth(req, res) {
     const baseUrl = publicBaseUrl();
     sendJson(res, 200, {
@@ -1294,6 +1324,14 @@ function createServer() {
             }
             if (req.method === 'GET' && pathname === '/health') {
                 return sendJson(res, 200, { status: 'ok', service: SERVICE, version: VERSION, model: DEFAULT_MODEL });
+            }
+            // Desktop host integration: the bundled wrapper starts this proxy
+            // and calls this endpoint when its window closes so the usage
+            // ledger flushes and the process exits cleanly. Only enabled when
+            // CCOP_SHUTDOWN_TOKEN is set at startup, and the caller must
+            // present that token.
+            if (req.method === 'POST' && pathname === '/api/shutdown') {
+                return await handleApiShutdown(req, res, requestId);
             }
             // Handlers below are async: they must be awaited, otherwise a
             // rejection escapes this try/catch and Node exits on the
